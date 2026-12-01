@@ -30,15 +30,18 @@ Claude Code ──HTTP hooks──▶ sgdemo web (Python daemon) ──SSE──
 
 ```bash
 cd codes/sgdemo
-export UV_CACHE_DIR="$(realpath ../../shared)/.cache/uv"
-uv sync                                             # Python 3.12 env
-pnpm --dir ui install && pnpm --dir ui build        # the UI (served by the daemon)
-cp .env.example .env                                # only for `sgdemo claude`: MINIMAX_API_KEY (or SGDEMO_ANTHROPIC_*)
+scripts/setup.sh          # Rust + Tauri CLI + uv env + `sgdemo` on PATH + UI build (no root; ~5 min first time)
+cp .env.example .env      # only for `sgdemo claude`: MINIMAX_API_KEY (or SGDEMO_ANTHROPIC_*)
 
-sgdemo agents            # what is installed on this Mac, and whether hooks are present
-sgdemo install           # ZCode + WorkBuddy hooks (Claude Code needs nothing written)
-sgdemo web               # monitor daemon + UI at http://127.0.0.1:8790 (opens the browser with `open`)
+sgdemo agents             # what is installed here, and whether hooks are present
+sgdemo install            # ZCode + WorkBuddy hooks (Claude Code needs nothing written)
+sgdemo web                # monitor daemon + UI at http://127.0.0.1:8790 (opens the browser)
 ```
+
+`scripts/setup.sh` is idempotent; it puts Rust in `~/.cache/rustup` + `~/.local`, installs `sgdemo`
+as a `uv tool` (editable, pointing at this checkout), and builds `ui/dist`. Manual equivalent:
+`uv sync && pnpm --dir ui install && pnpm --dir ui build`, then
+`UV_TOOL_BIN_DIR=~/.local/bin uv tool install --editable .`.
 
 Then run the demo in whichever agent you have:
 
@@ -141,19 +144,31 @@ follows a live one over SSE. Delete `runs/sessions/` to start clean.
 
 `src-tauri/` is a thin Tauri v2 shell: one window that loads the daemon URL (`http://127.0.0.1:8790`,
 changeable in `tauri.conf.json`). `sgdemo web --tauri` / `sgdemo demo --tauri` launch it instead of the
-browser when a build exists. The daemon still does all the work; the `.app` is the viewer.
+browser when a build exists. The daemon still does all the work; the window is the viewer.
 
-The browser path needs nothing extra and is what has been exercised end to end. The shell has **not
-been compiled yet** (the dev box has no Rust toolchain); the config follows the published v2 schema
-(external `http://` window URLs are allowed). On macOS:
+**Status (verified 2026-12-01, WSL2 Ubuntu 26.04):** `cargo tauri build` completes and produces
+`SpecGraph-Monitor_0.1.0_amd64.deb` and `.rpm`; the binary starts, initialises GTK and creates the
+window. In a rootless container it then aborts when WebKitGTK spawns its helper processes, because
+WebKit looks for them under a path hardcoded at *its* compile time (`/usr/lib/x86_64-linux-gnu/
+webkit2gtk-4.1/`). Installing the `.deb` with `apt` pulls `libwebkit2gtk-4.1-0` into `/usr` and avoids
+this; on a normal WSL desktop (WSLg) or macOS it is a non-issue.
+
+Two ways to get the build dependencies:
 
 ```bash
-curl https://sh.rustup.rs -sSf | sh            # Rust toolchain (Xcode command line tools required)
-cargo install tauri-cli --version '^2'
-pnpm --dir ui build
-cargo tauri icon ui/public/icon.png              # regenerates src-tauri/icons/* (icns/ico included)
-cargo tauri build                                # → src-tauri/target/release/bundle/macos/SpecGraph Monitor.app
+# A. you have sudo (normal WSL / Linux desktop):
+scripts/setup-system-deps.sh          # one apt install
+scripts/build-desktop.sh              # icons + cargo tauri build
+
+# B. no sudo (container / locked-down box): user-space sysroot from apt-get download + dpkg -x
+scripts/build-user-sysroot.sh          # ~160 .deb → ~/.cache/sgdemo-sysroot, ~320 MB
+source scripts/sysroot-env.sh && scripts/build-desktop.sh
 ```
+
+On macOS nothing needs sudo beyond Xcode's command line tools: `brew install pkgconf`, then
+`scripts/setup.sh` (installs Rust + Tauri CLI into user dirs) and `scripts/build-desktop.sh`
+(→ `bundle/macos/SpecGraph-Monitor.app`). AppImage is excluded from the bundle targets because its
+packager needs FUSE, which containers do not provide.
 
 ## Layout
 
@@ -211,8 +226,11 @@ unreachable daemon exits 2, WorkBuddy's `stdout/stderr/exitCode` tool result is 
 config writers merge into existing files, are idempotent, back up the original, and `--uninstall`
 removes only our entries (tests cover a user's own hooks surviving install + uninstall).
 
+**Verified, build** — `cargo tauri build` (Tauri CLI 2.13.0, rustc 1.100.1) against a user-space
+sysroot: `.deb` + `.rpm` produced, binary links and starts (GTK init, window creation) — see
+*Desktop shell* for the WebKit helper caveat in rootless containers.
+
 **Not verified** — a live ZCode or WorkBuddy session (neither is installed on the dev box: the launchers
 `sgdemo zcode` / `sgdemo codebuddy` detect `zcode`/`zcode-cli`/`codebuddy`/`workbuddy` on PATH and
 `/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs`, but have not been run); anything on macOS
-(the code has no Linux-only calls; `open` is used on darwin, WSL handling is a separate branch); the
-Tauri build.
+(the code has no Linux-only calls; `open` is used on darwin, WSL handling is a separate branch).

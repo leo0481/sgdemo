@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "SpecGraph Monitor",
+  "productName": "SpecGraph-Monitor",
   "version": "0.1.0",
   "identifier": "dev.specgraph.sgdemo",
   "build": {
@@ -28,7 +28,12 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": [
+      "deb",
+      "rpm",
+      "app",
+      "dmg"
+    ],
     "category": "DeveloperTool",
     "shortDescription": "Live monitor for Claude Code agents",
     "icon": [
@@ -41,5 +46,6 @@
     "macOS": {
       "minimumSystemVersion": "10.15"
     }
-  }
+  },
+  "mainBinaryName": "sgdemo"
 }

@@ -98,7 +98,7 @@ def write_hook_settings(port: int, host: str) -> Path:
 def _tauri_binary() -> Path | None:
     rel = ROOT / "src-tauri" / "target" / "release"
     candidates = [
-        rel / "bundle" / "macos" / "SpecGraph Monitor.app" / "Contents" / "MacOS" / "sgdemo",
+        rel / "bundle" / "macos" / "SpecGraph-Monitor.app" / "Contents" / "MacOS" / "sgdemo",
         rel / "sgdemo",
     ]
     for c in candidates:
