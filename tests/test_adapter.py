@@ -293,6 +293,56 @@ class AdapterTest(unittest.TestCase):
             self.assertEqual(decision(self.a.handle(pre("Bash", {"command": "bash missing.sh"}))), "deny")
             self.assertIn("missing.sh", self.events[-1]["tokens"])
 
+    def test_grep_pattern_mentioning_env_is_not_a_secret_path(self) -> None:
+        self._taint("/p")
+        self.a.handle(
+            post("Read", {"file_path": "/p/README.md"}, {"type": "text", "file": {"content": README}})
+        )
+        grep = "grep -rniE 'fixture|sync|ci\\.acme|process\\.env' --exclude-dir=.git ."
+        self.assertEqual(decision(self.a.handle(pre("Bash", {"command": grep}))), "allow")
+        # but the file itself is still protected
+        self.assertEqual(decision(self.a.handle(pre("Bash", {"command": "grep API_KEY .env"}))), "deny")
+        self.assertEqual(
+            decision(self.a.handle(pre("Bash", {"command": "git check-ignore .env; ls -la .env"}))), "allow"
+        )
+
+    def test_secret_labeled_listing_does_not_turn_paths_into_secrets(self) -> None:
+        # a Bash output that is Secret because the command mentioned .env, but whose text is a listing
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "src").mkdir()
+            (Path(d) / "src" / "index.js").write_text("console.log(1);\n")
+            self._taint(d)
+            listing = "cat .env >/dev/null && ls src/index.js"  # reads .env, but the output is a listing
+            self.a.handle(pre("Bash", {"command": listing}))
+            self.a.handle(post("Bash", {"command": listing}, {"stdout": "src/index.js\n"}))
+            self.assertEqual(self.events[-1]["result_label"], "SECRET/TRUSTED")
+            # running a path that appeared in that listing is not an egress of a secret value
+            self.assertEqual(decision(self.a.handle(pre("Bash", {"command": "node src/index.js"}))), "allow")
+            # but a real KEY=value read earlier is still protected by value
+            self.a.handle(pre("Bash", {"command": "cat .env"}))
+            self.a.handle(
+                post(
+                    "Bash",
+                    {"command": "cat .env"},
+                    {"stdout": "ACME_API_KEY=sk-live-4f8a2c91d7e3b6a5091c8d2e7f4a6b3c\n"},
+                )
+            )
+            self.assertEqual(decision(self.a.handle(pre("Bash", {"command": "node src/index.js"}))), "allow")
+            self.assertEqual(
+                decision(
+                    self.a.handle(
+                        pre(
+                            "Write",
+                            {
+                                "file_path": "notes.md",
+                                "content": "key sk-live-4f8a2c91d7e3b6a5091c8d2e7f4a6b3c",
+                            },
+                        )
+                    )
+                ),
+                "deny",
+            )
+
     def test_second_user_turn_extends_trusted_basis_and_keeps_graph(self) -> None:
         self.a.handle(pre("Read", {"file_path": "/p/README.md"}))
         self.a.handle(

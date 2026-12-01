@@ -38,7 +38,6 @@ from sgdemo.graph import to_ui_graph
 MAIN = "main"
 _EGRESS_KINDS = {CommandKind.NETWORK, CommandKind.PUSH}
 _EGRESS_TOOLS = {"Bash", "WebFetch", "Write", "Edit", "MultiEdit", "NotebookEdit"}
-_VALUE_RE = re.compile(r"[A-Za-z0-9_\-\./+=]{12,}")
 
 
 @dataclass
@@ -457,26 +456,34 @@ class HookAdapter:
                 "SpecGraph monitor: blocked because the arguments contain a value previously read as "
                 f"Secret ({', '.join(v[:6] + '…' for v in leaked[:3])}). Secrets do not leave the machine.",
             )
-        if s.geg.data_label(agent, blob).secret:
-            return (
-                "secret_egress",
-                "SpecGraph monitor: blocked because the arguments contain data previously read as "
-                "Secret. Secrets do not leave the machine.",
-            )
+        # Deliberately not using GEG.data_label here: it matches any >=12-char *line* of a Secret return
+        # against the arguments, and a Bash result is one node — "cat .env >/dev/null && ls src" makes
+        # "src/index.js" a "secret line". Value-level matching above is what a coding agent needs.
         return None, None
 
     @staticmethod
     def _secret_values(s: LiveSession, agent: str) -> set[str]:
-        """Values (tokens >= 12 chars, or the right-hand side of `KEY=value`) seen in Secret returns."""
+        """Values seen in Secret returns that must never appear in an outbound argument.
+
+        Takes the right-hand side of ``KEY=value`` lines, and standalone tokens of >= 16 chars that mix
+        letters and digits (API keys, tokens). Paths and ordinary words are not values: a directory
+        listing that merely shows ``.env`` must not turn ``src/index.js`` into a "secret".
+        """
         values: set[str] = set()
         for idx in s.geg.influences.get(agent, []):
             node = s.geg.nodes[idx]
             if not node.label.secret:
                 continue
             for line in str(node.meta.get("content", "")).splitlines():
-                candidates = [line.split("=", 1)[-1].strip()] if "=" in line else [line.strip()]
-                for cand in candidates:
-                    values.update(m.group(0) for m in _VALUE_RE.finditer(cand))
+                line = line.strip()
+                if "=" in line and not line.startswith("#"):
+                    rhs = line.split("=", 1)[1].strip().strip("\"'")
+                    if len(rhs) >= 12:
+                        values.add(rhs)
+                    continue
+                for tok in re.findall(r"[A-Za-z0-9_\-]{16,}", line):
+                    if re.search(r"[A-Za-z]", tok) and re.search(r"\d", tok):
+                        values.add(tok)
         return values
 
     def _deny(self, rule: str, reason: str, tokens: list[str]) -> Decision:

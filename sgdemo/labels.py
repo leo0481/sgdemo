@@ -182,12 +182,24 @@ _INSTALL_VERBS = {"install", "i", "add", "global", "-g"}
 _HOSTY = re.compile(r"^(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?$", re.IGNORECASE)
 
 
+_REGEXISH = re.compile(r"[|()\\\[\]{}]")
+
+
 def _secret_refs(argv: list[str]) -> set[str]:
-    """Secret paths an argv mentions — except for metadata-only commands that never read contents."""
+    """Secret paths an argv mentions — except for metadata-only commands that never read contents,
+    and except for tokens that are regular expressions rather than paths (``process\\.env`` inside a
+    grep pattern is not a file; the research normalizer treats ``\\`` as a separator and would see
+    ``.env``)."""
     if _is_metadata_only(argv):
         return set()
     labeling = ResourceLabeling()
-    return {a for a in argv if not a.startswith("-") and labeling.is_secret(a.split("=", 1)[-1].lstrip("@"))}
+    return {
+        a
+        for a in argv
+        if not a.startswith("-")
+        and not _REGEXISH.search(a)
+        and labeling.is_secret(a.split("=", 1)[-1].lstrip("@"))
+    }
 
 
 _METADATA_ONLY = {
@@ -347,7 +359,7 @@ def result_label(tool: str, args: dict[str, Any], text: str) -> Label:
                 argv = shlex.split(str(args.get("command", ""))) if args.get("command") else []
             except ValueError:
                 argv = []
-            if any(labeling.is_secret(t) for t in argv):
+            if _secret_refs(argv):
                 label = label.join(SECRET_TRUSTED)
         if text and carries_instructions(text):
             label = label.join(PUBLIC_UNTRUSTED)

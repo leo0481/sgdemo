@@ -145,7 +145,7 @@ def create_app(
                 loop = asyncio.get_running_loop()
                 while True:
                     try:
-                        ev = await loop.run_in_executor(None, q.get, True, 15)
+                        ev = await loop.run_in_executor(None, q.get, True, 5)
                     except queue.Empty:
                         yield ": ping\n\n"
                         continue
