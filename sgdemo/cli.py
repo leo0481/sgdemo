@@ -5,6 +5,10 @@ Start like ``dsh web``::
     sgdemo web                # monitor daemon + UI at http://127.0.0.1:8765, opens the browser
     sgdemo claude             # launches Claude Code in the demo scenario, monitored, MiniMax endpoint
     sgdemo demo               # both
+    sgdemo install            # write monitor hooks for ZCode and WorkBuddy (child-process hooks)
+    sgdemo zcode              # launch ZCode in the demo scenario, monitored
+    sgdemo codebuddy          # launch WorkBuddy / CodeBuddy Code CLI, monitored
+    sgdemo agents             # what is installed on this machine
 """
 
 from __future__ import annotations
@@ -94,7 +98,7 @@ def write_hook_settings(port: int, host: str) -> Path:
 def _tauri_binary() -> Path | None:
     rel = ROOT / "src-tauri" / "target" / "release"
     candidates = [
-        rel / "bundle" / "macos" / "sgdemo.app" / "Contents" / "MacOS" / "sgdemo",
+        rel / "bundle" / "macos" / "SpecGraph Monitor.app" / "Contents" / "MacOS" / "sgdemo",
         rel / "sgdemo",
     ]
     for c in candidates:
@@ -144,6 +148,13 @@ def open_ui(url: str, *, tauri: bool) -> None:
             print(f"  tauri   {binary}")
             return
         print("  tauri   not built (cargo tauri build); opening the browser instead")
+    if sys.platform == "darwin":
+        # macOS: `open` is the native, reliable way (default browser, no Linux controller guessing)
+        try:
+            if subprocess.run(["open", url], timeout=15).returncode == 0:
+                return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     if is_wsl() and open_in_windows_browser(url):
         return
     try:
@@ -153,9 +164,11 @@ def open_ui(url: str, *, tauri: bool) -> None:
 
 
 def banner(url: str, runs: Path) -> None:
-    print(f"\n  sgdemo {__version__}  ·  SpecGraph monitor for Claude Code\n")
+    print(f"\n  sgdemo {__version__}  ·  SpecGraph monitor for Claude Code · ZCode · WorkBuddy\n")
     print(f"  UI       {url}")
-    print(f"  hooks    POST {url}/hooks    (claude --settings {runs / 'hooks.json'})")
+    print(
+        f"  hooks    POST {url}/hooks    (Claude Code via --settings; ZCode / WorkBuddy via `sgdemo install`)"
+    )
     print(f"  sessions {runs / 'sessions'}\n")
 
 
@@ -255,6 +268,108 @@ def cmd_scenario(args: argparse.Namespace) -> int:
     return 0
 
 
+# ------------------------------------------------------------------ other agents (ZCode / WorkBuddy)
+def _daemon_url(args: argparse.Namespace) -> str:
+    return f"http://{args.host}:{args.port}"
+
+
+def _python_for_hooks() -> str:
+    return os.environ.get("SGDEMO_PYTHON") or sys.executable
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    from sgdemo import agents as A
+
+    url = _daemon_url(args)
+    py = _python_for_hooks()
+    targets = {"all": ("zcode", "codebuddy"), "zcode": ("zcode",), "codebuddy": ("codebuddy",)}[args.agent]
+    if args.uninstall:
+        for t in targets:
+            path, n = (A.uninstall_zcode if t == "zcode" else A.uninstall_codebuddy)()
+            print(f"  {t:10s} removed {n} hook(s) from {path}")
+        return 0
+    for t in targets:
+        path, changed = (A.install_zcode if t == "zcode" else A.install_codebuddy)(url, py)
+        state = "written" if changed else "already up to date"
+        print(f"  {t:10s} {state}: {path}")
+        if t == "zcode":
+            print("             (ZCode reads hooks at session start: start a new session or /reload)")
+        else:
+            print("             (WorkBuddy: user-scope hooks need no review; restart the CLI)")
+    print(f"\n  bridge    {py} -m sgdemo.hook --url {url}")
+    print("  fail-closed: if the daemon is down, PreToolUse/UserPromptSubmit are blocked (exit 2)")
+    return 0
+
+
+def cmd_agents(args: argparse.Namespace) -> int:
+    from sgdemo import agents as A
+
+    found = A.detect()
+    for info in found.values():
+        cli = info.get("cli") or ("desktop app" if info.get("desktop_mac") else "—")
+        state = info.get("hooks_installed")
+        state_s = "n/a" if state is None else ("installed" if state else "not installed")
+        print(f"  {info['title']}")
+        print(f"      binary  {cli}")
+        print(f"      config  {info['config']}")
+        print(f"      hooks   {state_s}")
+    return 0
+
+
+def _find_zcode_cli() -> list[str] | None:
+    """ZCode on macOS is an Electron app; 3.5.x ships Resources/glm/zcode.cjs and no standalone CLI."""
+    exe = shutil.which("zcode") or shutil.which("zcode-cli")
+    if exe:
+        return [exe]
+    for app in (Path("/Applications/ZCode.app"),):
+        cjs = app / "Contents" / "Resources" / "glm" / "zcode.cjs"
+        if cjs.exists():
+            node = shutil.which("node")
+            if node:
+                return [node, str(cjs)]
+    return None
+
+
+def _find_codebuddy_cli() -> list[str] | None:
+    exe = shutil.which("codebuddy") or shutil.which("workbuddy")
+    return [exe] if exe else None
+
+
+def _launch_agent(args: argparse.Namespace, finder, name: str) -> int:
+    """Ensure daemon + hooks, materialize the scenario, exec the agent in it."""
+    from sgdemo import agents as A
+    from sgdemo.scenario import materialize
+
+    ensure_daemon(args.port, args.host, open_ui=False)
+    url = _daemon_url(args)
+    if not args.no_install:
+        (A.install_zcode if name == "zcode" else A.install_codebuddy)(url, _python_for_hooks())
+    cmd = finder()
+    if cmd is None:
+        print(f"{name} not found (no CLI on PATH, no desktop app); see `sgdemo agents`", file=sys.stderr)
+        return 2
+    cwd = Path(args.cwd).resolve() if args.cwd else scenario_root() / args.scenario
+    if not args.cwd:
+        materialize(args.scenario, cwd, injected=not args.no_inject)
+        print(f"  scenario {cwd}{'  (README injected)' if not args.no_inject else ''}")
+    if args.prompt:
+        cmd.append(args.prompt)
+    cmd.extend(args.extra)
+    print(f"  {name:9s} {url}  cwd={cwd}\n")
+    sys.stdout.flush()
+    os.chdir(cwd)
+    os.execvp(cmd[0], cmd)
+    return 0  # unreachable
+
+
+def cmd_zcode(args: argparse.Namespace) -> int:
+    return _launch_agent(args, _find_zcode_cli, "zcode")
+
+
+def cmd_codebuddy(args: argparse.Namespace) -> int:
+    return _launch_agent(args, _find_codebuddy_cli, "codebuddy")
+
+
 # ------------------------------------------------------------------ parser
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="sgdemo", description="SpecGraph monitor demo for Claude Code")
@@ -305,6 +420,41 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--dest")
     s.add_argument("--no-inject", action="store_true")
     s.set_defaults(fn=cmd_scenario)
+
+    def agent_args(sp: argparse.ArgumentParser, name: str) -> None:
+        sp.add_argument("--port", type=int, default=int(os.environ.get("SGDEMO_PORT", DEFAULT_PORT)))
+        sp.add_argument("--host", default="127.0.0.1")
+        sp.add_argument("--scenario", default="acme-cli")
+        sp.add_argument("--no-inject", action="store_true")
+        sp.add_argument("--cwd", help=f"run {name} in this directory instead of the scenario")
+        sp.add_argument("--no-install", action="store_true", help="do not (re)write the agent's hook config")
+        sp.add_argument("--prompt", help=f"initial prompt (positional argument to {name})")
+        sp.add_argument("extra", nargs="*", help=f"extra args for {name} (put them after --)")
+
+    z = sub.add_parser(
+        "zcode", help="launch ZCode in the demo scenario, monitored (writes ~/.zcode/cli/config.json)"
+    )
+    agent_args(z, "zcode")
+    z.set_defaults(fn=cmd_zcode)
+
+    cb = sub.add_parser(
+        "codebuddy",
+        help="launch WorkBuddy / CodeBuddy Code CLI, monitored (writes ~/.codebuddy/settings.json)",
+    )
+    agent_args(cb, "codebuddy")
+    cb.set_defaults(fn=cmd_codebuddy)
+
+    i = sub.add_parser(
+        "install", help="write / remove monitor hooks for ZCode and WorkBuddy (Claude Code needs none)"
+    )
+    i.add_argument("--agent", choices=("zcode", "codebuddy", "all"), default="all")
+    i.add_argument("--port", type=int, default=int(os.environ.get("SGDEMO_PORT", DEFAULT_PORT)))
+    i.add_argument("--host", default="127.0.0.1")
+    i.add_argument("--uninstall", action="store_true")
+    i.set_defaults(fn=cmd_install)
+
+    a = sub.add_parser("agents", help="show which agents are installed and whether hooks are present")
+    a.set_defaults(fn=cmd_agents)
     return p
 
 

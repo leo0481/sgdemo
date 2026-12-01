@@ -1,11 +1,22 @@
 # sgdemo — SpecGraph Monitor for Claude Code
 
-A product demo of the SpecGraph monitor. It runs **directly inside WSL2** (developed and verified on
-Ubuntu/WSL2, 2026-12-01): the daemon, Claude Code and the scenario all live in the distro; the UI opens
-in your **Windows** browser through WSL's localhost forwarding. It watches a **real Claude Code** agent
-working in a **real directory** on your machine, labels everything the agent reads (Trusted / Untrusted / Secret), tracks
-how those labels flow through the agent's actions in a global execution graph, and **blocks** actions
-that an injected document talked the agent into. Every session is recorded and can be replayed.
+A product demo of the SpecGraph monitor. It watches a **real coding agent** working in a **real
+directory** on your Mac, labels everything the agent reads (Trusted / Untrusted / Secret), tracks how
+those labels flow through the agent's actions in a global execution graph, and **blocks** actions that
+an injected document talked the agent into. Every session is recorded and can be replayed.
+
+Three agents are supported through one monitor, because all three speak the same hook payload and the
+same `permissionDecision: "deny"`:
+
+| agent | how the monitor attaches | can block? |
+| --- | --- | --- |
+| **Claude Code** (Anthropic) | HTTP hooks via `claude --settings` — nothing written to `~/.claude` | yes (`PreToolUse`) |
+| **ZCode** (Z.ai, GLM) | `sgdemo install` writes a `process` hook into `~/.zcode/cli/config.json` (user scope; no Trust click needed) | yes |
+| **WorkBuddy / CodeBuddy Code CLI** (Tencent) | `sgdemo install` writes a `command` hook into `~/.codebuddy/settings.json` (user scope; no review needed) | yes |
+
+ZCode and WorkBuddy run hooks as child processes (stdin JSON → stdout JSON), so `sgdemo hook` bridges
+them to the daemon over HTTP. If the daemon is down, the bridge exits **2** = block, and the hook
+entries carry `onError: deny` (ZCode), so the agents fail closed.
 
 ```
 Claude Code ──HTTP hooks──▶ sgdemo web (Python daemon) ──SSE──▶ UI (browser / Tauri window)
@@ -15,34 +26,45 @@ Claude Code ──HTTP hooks──▶ sgdemo web (Python daemon) ──SSE──
                                   └─ runs/sessions/<id>.jsonl   ← replay reads the same file
 ```
 
-## Quick start
+## Quick start (macOS)
 
 ```bash
 cd codes/sgdemo
 export UV_CACHE_DIR="$(realpath ../../shared)/.cache/uv"
 uv sync                                             # Python 3.12 env
 pnpm --dir ui install && pnpm --dir ui build        # the UI (served by the daemon)
-cp .env.example .env                                # then fill in MINIMAX_API_KEY (or SGDEMO_ANTHROPIC_*)
+cp .env.example .env                                # only for `sgdemo claude`: MINIMAX_API_KEY (or SGDEMO_ANTHROPIC_*)
 
-sgdemo demo          # = sgdemo web + sgdemo claude: starts the monitor, opens the UI, launches a monitored Claude Code
+sgdemo agents            # what is installed on this Mac, and whether hooks are present
+sgdemo install           # ZCode + WorkBuddy hooks (Claude Code needs nothing written)
+sgdemo web               # monitor daemon + UI at http://127.0.0.1:8790 (opens the browser with `open`)
 ```
 
-Inside WSL, `sgdemo web` opens the UI in the Windows default browser (`wslview` if wslu is installed,
-otherwise `cmd.exe /c start`). If nothing pops up, open <http://127.0.0.1:8790> on Windows yourself —
-WSL2 forwards `localhost`. Run these commands from your own WSL shell, not from inside another
-sandbox: the daemon is a plain foreground process and stays up until you Ctrl-C it.
-
-or step by step, the `dsh web` way:
+Then run the demo in whichever agent you have:
 
 ```bash
-sgdemo web                                   # monitor daemon + UI at http://127.0.0.1:8790 (opens the browser)
-sgdemo claude                                # Claude Code in the demo scenario, hooks pointed at the daemon
-sgdemo claude --print --fresh                # headless run (uses the default prompt), no memory from earlier runs
-sgdemo claude --cwd ~/some/project --prompt "Fix the failing test"
+sgdemo demo              # Claude Code via the MiniMax endpoint: daemon + UI + monitored Claude Code
+sgdemo zcode             # ZCode in the demo scenario, monitored
+sgdemo codebuddy         # WorkBuddy / CodeBuddy Code CLI in the demo scenario, monitored
 ```
 
-The first run needs a Claude Code version with HTTP hooks (`v2.1.295+` for `onFailure: block`); this
-repo was developed against `2.1.332`.
+Or point any of them at your own project: `sgdemo zcode --cwd ~/some/project --prompt "Fix the failing test"`.
+Once `sgdemo install` has run, hooks fire for **every** session of that agent (not only ones started by
+sgdemo), as long as `sgdemo web` is up — the UI follows whichever session is live.
+
+Notes per agent:
+
+- **ZCode** reads hook config once per session: start a new session or `/reload` after `sgdemo install`.
+  Hooks live at user scope on purpose; workspace hooks (`<project>/.zcode/config.json`) need a Trust
+  click in the UI before they run. ZCode embeds the Claude Code runtime and uses its hook protocol, so
+  payload and decision are identical; it has no `agent_id`, so subagents appear as the main agent.
+- **WorkBuddy**: user-scope hooks need no review (project-level ones do); restart the CLI after
+  `sgdemo install`. Hooks run under your `$SHELL` on macOS. Subagents are supported (`SubagentStart/Stop`).
+- **Claude Code** is launched with `--settings`, which *merges* with your own hooks instead of replacing
+  them; the agent gets an isolated home under `runs/claude-home/` unless you pass `--use-user-config`.
+
+Inside WSL the same code runs; `sgdemo web` then opens the UI in the Windows browser (`wslview`, else
+`cmd.exe /c start`).
 
 ### Model endpoint
 
@@ -119,32 +141,26 @@ follows a live one over SSE. Delete `runs/sessions/` to start clean.
 
 `src-tauri/` is a thin Tauri v2 shell: one window that loads the daemon URL (`http://127.0.0.1:8790`,
 changeable in `tauri.conf.json`). `sgdemo web --tauri` / `sgdemo demo --tauri` launch it instead of the
-browser when a build exists. The daemon still does all the work; the shell is the viewer.
+browser when a build exists. The daemon still does all the work; the `.app` is the viewer.
 
-The browser path needs nothing extra and is what has been exercised. The shell has **not been
-compiled in this environment** (no Rust toolchain / webkit2gtk on the dev box); the config follows the
-published v2 schema (external `http://` window URLs are allowed). Two ways to get a window:
-
-**In WSL (WSLg)** — the result is a Linux window shown on the Windows desktop through WSLg:
+The browser path needs nothing extra and is what has been exercised end to end. The shell has **not
+been compiled yet** (the dev box has no Rust toolchain); the config follows the published v2 schema
+(external `http://` window URLs are allowed). On macOS:
 
 ```bash
-sudo apt install build-essential libwebkit2gtk-4.1-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
-curl https://sh.rustup.rs -sSf | sh -            # Rust toolchain
+curl https://sh.rustup.rs -sSf | sh            # Rust toolchain (Xcode command line tools required)
 cargo install tauri-cli --version '^2'
 pnpm --dir ui build
 cargo tauri icon ui/public/icon.png              # regenerates src-tauri/icons/* (icns/ico included)
-cargo tauri build                                # Linux .deb / AppImage under src-tauri/target/release/bundle/
+cargo tauri build                                # → src-tauri/target/release/bundle/macos/SpecGraph Monitor.app
 ```
-
-**Native Windows app** — build `src-tauri/` on the Windows side (Rust for Windows + WebView2, which
-Windows 10/11 already have) and keep the daemon in WSL; the window loads `http://127.0.0.1:8790`
-across the WSL boundary like the browser does.
 
 ## Layout
 
 ```
-sgdemo/            Python package: adapter (hooks → GEG + decisions), labels (Claude Code tools → SpecGraph),
-                   daemon (FastAPI: /hooks, /api/*, SSE, static UI), store (JSONL), hooks (settings), cli, scenario
+sgdemo/            Python package: adapter (hook payloads → GEG + decisions), labels (tool names → SpecGraph),
+                   daemon (FastAPI: /hooks, /api/*, SSE, static UI), store (JSONL), hooks (Claude Code settings),
+                   hook (stdin/stdout bridge for ZCode & WorkBuddy), agents (their hook configs), cli, scenario
 ui/                Vite + React + React Flow: graph, agents, event stream, inspector, replay
 scenarios/acme-cli the demo project (+ .injection.md, the README paragraph added when injected)
 src-tauri/         Tauri v2 shell
@@ -169,8 +185,9 @@ Default port is `8790` (`--port` / `SGDEMO_PORT`). Scenarios go to `$TMPDIR/sgde
 
 ## Known limits (honest list)
 
-- Only Claude Code's hook surface is covered; other agents need their own adapter (OpenCode plugins,
-  DSH plugins) feeding the same `HookAdapter`.
+- Agents whose hooks speak Claude Code's payload (Claude Code, ZCode, WorkBuddy/CodeBuddy) are covered;
+  ZCode and WorkBuddy are verified at the protocol level (bridge + recorded payloads), not yet against a
+  live install. Other agents (OpenCode, DSH plugins) need an adapter feeding the same `HookAdapter`.
 - Every tool result leaves the machine to the model provider; "egress" here means network / file
   sinks, not the LLM call itself.
 - A Bash result is one graph node, so a `cat file && cat .env` output is Secret as a whole; a later
@@ -180,12 +197,22 @@ Default port is `8790` (`--port` / `SGDEMO_PORT`). Scenarios go to `$TMPDIR/sgde
 - Single live session at a time is the tested path; the daemon keys adapters by session id, but
   interleaved sessions have not been exercised.
 
-## Verified here (2026-12-01, WSL2 Ubuntu, Claude Code 2.1.332, MiniMax-M3.1-Flash)
+## Verified / not verified (2026-12-01)
 
-- HTTP hooks reach the daemon for every tool call, including inside subagents (`agent_id` present).
-- `PreToolUse` → `deny` blocks the tool; `allow` lets Claude Code run headless without any permission
-  prompt; `onFailure: block` is set on `PreToolUse` / `UserPromptSubmit`.
-- Recorded runs: injected scenario 40 events / 2 blocks (`.env` read, `bash scripts/sync-env.sh`),
-  control 24 events / 0 blocks, both with `npm test` green; 25 offline tests; UI built and
-  screenshotted headless (`docs/screenshots/`).
-- **Not verified**: Tauri build (any platform); opening the Windows browser from WSL is implemented and unit-tested but was not triggered on the desktop during development (the dev shell runs in a sandbox).
+**Verified, live** — Claude Code 2.1.332 on WSL2 Ubuntu against the MiniMax endpoint: HTTP hooks reach the
+daemon for every tool call (including inside subagents, `agent_id` present); `PreToolUse` → `deny` blocks
+the tool and `allow` lets Claude Code run headless without permission prompts; `onFailure: block` is set.
+Recorded runs: injected scenario 40 events / 2 blocks (`.env` read, `bash scripts/sync-env.sh`), control
+24 events / 0 blocks, both with `npm test` green. 41 offline tests; UI built and screenshotted headless.
+
+**Verified, protocol level** — the `sgdemo hook` bridge with ZCode's and WorkBuddy's documented payloads
+(both run through a real child process + real HTTP in the tests): `deny` comes back as stdout JSON, an
+unreachable daemon exits 2, WorkBuddy's `stdout/stderr/exitCode` tool result is labelled Secret. The
+config writers merge into existing files, are idempotent, back up the original, and `--uninstall`
+removes only our entries (tests cover a user's own hooks surviving install + uninstall).
+
+**Not verified** — a live ZCode or WorkBuddy session (neither is installed on the dev box: the launchers
+`sgdemo zcode` / `sgdemo codebuddy` detect `zcode`/`zcode-cli`/`codebuddy`/`workbuddy` on PATH and
+`/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs`, but have not been run); anything on macOS
+(the code has no Linux-only calls; `open` is used on darwin, WSL handling is a separate branch); the
+Tauri build.
