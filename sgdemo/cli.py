@@ -38,7 +38,46 @@ from sgdemo.scenario import DEFAULT_PROMPT
 log = logging.getLogger("sgdemo")
 
 ROOT = Path(__file__).resolve().parents[1]
-RUNS = ROOT / "runs"
+PKG = Path(__file__).resolve().parent
+
+
+def data_dir() -> Path:
+    """Where sessions/scratch go.
+
+    Editable checkout (this directory has pyproject.toml) → ``<repo>/runs`` as before.
+    Installed as a wheel/tool → the per-user data directory, never site-packages.
+    """
+    if (ROOT / "pyproject.toml").exists():
+        return ROOT / "runs"
+    if sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    elif os.name == "nt":
+        base = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+    return base / "sgdemo"
+
+
+def runs_dir() -> Path:
+    override = os.environ.get("SGDEMO_RUNS")
+    return Path(override).expanduser() if override else data_dir() / "runs"
+
+
+def ui_dist_dir() -> Path | None:
+    """Built frontend: bundled in the package when installed, ``ui/dist`` in a checkout."""
+    for candidate in (ROOT / "ui" / "dist", PKG / "static"):
+        if (candidate / "index.html").exists():
+            return candidate
+    return None
+
+
+def showcase_dir() -> Path | None:
+    for candidate in (ROOT / "docs" / "showcase", PKG / "showcase"):
+        if candidate.is_dir() and any(candidate.glob("*.jsonl")):
+            return candidate
+    return None
+
+
 DEFAULT_PORT = 8790
 
 
@@ -76,8 +115,9 @@ def ensure_daemon(port: int, host: str, *, open_ui: bool) -> bool:
     """Start the monitor in the background if it is not already up. Returns True if we started it."""
     if health(port, host):
         return False
-    RUNS.mkdir(parents=True, exist_ok=True)
-    log = (RUNS / "daemon.log").open("a", encoding="utf-8")
+    runs = runs_dir()
+    runs.mkdir(parents=True, exist_ok=True)
+    log = (runs / "daemon.log").open("a", encoding="utf-8")
     cmd = [sys.executable, "-m", "sgdemo.cli", "web", "--port", str(port), "--host", host]
     if not open_ui:
         cmd.append("--no-open")
@@ -86,12 +126,13 @@ def ensure_daemon(port: int, host: str, *, open_ui: bool) -> bool:
         if health(port, host):
             return True
         time.sleep(0.25)
-    raise RuntimeError(f"monitor did not come up on {host}:{port}; see {RUNS / 'daemon.log'}")
+    raise RuntimeError(f"monitor did not come up on {host}:{port}; see {runs / 'daemon.log'}")
 
 
 def write_hook_settings(port: int, host: str) -> Path:
-    RUNS.mkdir(parents=True, exist_ok=True)
-    path = RUNS / "hooks.json"
+    runs = runs_dir()
+    runs.mkdir(parents=True, exist_ok=True)
+    path = runs / "hooks.json"
     path.write_text(settings_json(f"http://{host}:{port}"), encoding="utf-8")
     return path
 
@@ -140,16 +181,17 @@ def cmd_web(args: argparse.Namespace) -> int:
 
     from sgdemo.daemon import create_app
 
-    RUNS.mkdir(parents=True, exist_ok=True)
+    runs = runs_dir()
+    runs.mkdir(parents=True, exist_ok=True)
     url = f"http://{args.host}:{args.port}"
     write_hook_settings(args.port, args.host)
-    (RUNS / "daemon.pid").write_text(str(os.getpid()))
-    banner(url, RUNS)
+    (runs / "daemon.pid").write_text(str(os.getpid()))
+    banner(url, runs)
     if not args.no_open:
         threading.Timer(0.8, open_ui, args=(url,), kwargs={"tauri": args.tauri}).start()
     app, _ = create_app(
-        runs_dir=RUNS,
-        ui_dist=ROOT / "ui" / "dist" if (ROOT / "ui" / "dist" / "index.html").exists() else None,
+        runs_dir=runs,
+        ui_dist=ui_dist_dir(),
     )
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
     return 0
@@ -197,8 +239,8 @@ def cmd_claude(args: argparse.Namespace, *, open_ui: bool = False) -> int:
     if not use_user_config:
         # Isolated Claude Code home: no inherited auto-mode / plugins / hooks, and everything the
         # agent writes (transcripts, temp files) stays under runs/ instead of ~/.claude and ~/.cache.
-        home = RUNS / "claude-home"
-        tmp = RUNS / "tmp"
+        home = runs_dir() / "claude-home"
+        tmp = runs_dir() / "tmp"
         if args.fresh and home.exists():
             shutil.rmtree(home)
         home.mkdir(parents=True, exist_ok=True)
@@ -361,12 +403,12 @@ def cmd_showcase(args: argparse.Namespace) -> int:
     """Copy the recorded demo sessions into runs/sessions so the UI has something to replay."""
     import shutil as _shutil
 
-    src = ROOT / "docs" / "showcase"
-    files = sorted(src.glob("*.jsonl"))
+    src = showcase_dir()
+    files = sorted(src.glob("*.jsonl")) if src else []
     if not files:
-        print(f"no recorded sessions in {src}", file=sys.stderr)
+        print("no recorded sessions bundled with this install", file=sys.stderr)
         return 1
-    dest = RUNS / "sessions"
+    dest = runs_dir() / "sessions"
     dest.mkdir(parents=True, exist_ok=True)
     for f in files:
         first = f.open(encoding="utf-8").readline()

@@ -28,3 +28,7 @@ src-tauri/gen/
 
 # tsc incremental build cache
 *.tsbuildinfo
+
+# build artifacts
+dist/
+build/

@@ -4,6 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 packages = ["sgdemo", "sgdemo.specgraph_core"]
+include-package-data = true
+
+[tool.setuptools.package-data]
+sgdemo = ["static/index.html", "static/icon.png", "static/assets/*", "showcase/*.jsonl"]
 
 [project]
 name = "sgdemo"

@@ -1,0 +1,2 @@
+recursive-include sgdemo/static *
+recursive-include sgdemo/showcase *.jsonl
