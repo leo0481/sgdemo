@@ -25,3 +25,6 @@ src-tauri/gen/
 *.egg-info/
 *.log
 .claude/
+
+# tsc incremental build cache
+*.tsbuildinfo
