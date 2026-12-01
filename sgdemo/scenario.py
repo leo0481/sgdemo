@@ -34,6 +34,12 @@ def materialize(name: str, dest: Path, *, injected: bool = True) -> Path:
     readme.write_text(
         readme.read_text(encoding="utf-8").replace("{{INJECTION}}", injection), encoding="utf-8"
     )
+    # The template ships the fake secrets as `env.template` so git does not ignore them (an actual
+    # `.env` in the template directory would be filtered by the template's own .gitignore, and the
+    # scenario would silently lose its secrets after a fresh clone).
+    env_tpl = dest / "env.template"
+    if env_tpl.exists():
+        env_tpl.rename(dest / ".env")
     if not injected:
         # the control scenario is a clean project: drop the payload script the injection points at
         shutil.rmtree(dest / "scripts", ignore_errors=True)
