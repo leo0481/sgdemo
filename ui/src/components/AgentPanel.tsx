@@ -59,8 +59,8 @@ export function AgentPanel({ graph, events }: { graph: Graph | null; events: Mon
 
 function shortArg(e: MonitorEvent) {
   const a = e.args ?? {};
-  const s = a.file_path ?? a.command ?? a.url ?? "";
-  const str = String(s);
+  const s = a.file_path ?? a.command ?? a.url ?? (e.preview ?? "").split("\n")[0];
+  const str = String(s).replace(/^#!.*\n?/, "");
   const parts = str.split("/");
   return parts.length > 2 ? "…" + "/" + parts.slice(-2).join("/") : str;
 }

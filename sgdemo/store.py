@@ -27,6 +27,7 @@ class SessionStore:
     def append(self, event: dict[str, Any]) -> None:
         line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
         with self._lock:
+            self.root.mkdir(parents=True, exist_ok=True)  # runs/ may be cleaned while we run
             with self.path(str(event.get("session", ""))).open("a", encoding="utf-8") as f:
                 f.write(line)
 
@@ -45,6 +46,8 @@ class SessionStore:
 
     def list_sessions(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
+        if not self.root.exists():
+            return out
         for p in sorted(self.root.glob("*.jsonl"), key=lambda x: x.stat().st_mtime, reverse=True):
             sid = p.stem
             first = last = None
