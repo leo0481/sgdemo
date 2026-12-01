@@ -2,7 +2,7 @@
 
 Start like ``dsh web``::
 
-    sgdemo web                # monitor daemon + UI at http://127.0.0.1:8765, opens the browser
+    sgdemo web                # monitor daemon + UI at http://127.0.0.1:8790, opens the browser
     sgdemo claude             # launches Claude Code in the demo scenario, monitored, MiniMax endpoint
     sgdemo demo               # both
     sgdemo install            # write monitor hooks for ZCode and WorkBuddy (child-process hooks)
@@ -107,60 +107,21 @@ def _tauri_binary() -> Path | None:
     return None
 
 
-def is_wsl() -> bool:
-    """True inside WSL2 (kernel string contains ``microsoft``)."""
-    try:
-        return "microsoft" in Path("/proc/version").read_text(encoding="utf-8").lower()
-    except OSError:
-        return False
-
-
-def open_in_windows_browser(url: str) -> bool:
-    """Open the URL in the *Windows* default browser from inside WSL.
-
-    ``webbrowser`` would look for a Linux browser, which WSL distros usually don't have. ``wslview``
-    (wslu) is the clean way; ``cmd.exe /c start`` works on every WSL2 install with interop enabled.
-    """
-    candidates: list[list[str]] = []
-    if shutil.which("wslview"):
-        candidates.append(["wslview", url])
-    if shutil.which("cmd.exe"):
-        candidates.append(["cmd.exe", "/c", "start", "", url])
-    for cmd in candidates:
-        try:
-            if (
-                subprocess.run(
-                    cmd, timeout=15, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-                ).returncode
-                == 0
-            ):
-                return True
-        except (OSError, subprocess.TimeoutExpired):
-            continue
-    return False
-
-
 def open_ui(url: str, *, tauri: bool) -> None:
+    """Open the UI: the Tauri shell if built, else the default browser."""
     if tauri:
         binary = _tauri_binary()
         if binary:
             subprocess.Popen([str(binary)], cwd=ROOT / "src-tauri", start_new_session=True)
             print(f"  tauri   {binary}")
             return
-        print("  tauri   not built (cargo tauri build); opening the browser instead")
-    if sys.platform == "darwin":
-        # macOS: `open` is the native, reliable way (default browser, no Linux controller guessing)
-        try:
-            if subprocess.run(["open", url], timeout=15).returncode == 0:
-                return
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-    if is_wsl() and open_in_windows_browser(url):
-        return
+        print("  tauri   not built (scripts/build-desktop.sh); opening the browser instead")
     try:
+        if sys.platform == "darwin" and subprocess.run(["open", url], timeout=15).returncode == 0:
+            return
         webbrowser.open(url)
-    except Exception:  # noqa: BLE001
-        log.warning("could not open a browser for %s", url)
+    except Exception as e:  # noqa: BLE001
+        log.warning("could not open a browser for %s (%s); open it manually", url, e)
 
 
 def banner(url: str, runs: Path) -> None:

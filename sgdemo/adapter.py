@@ -27,13 +27,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from specgraph.geg import GEG
-from specgraph.labels import TRUSTED_PUBLIC, ResourceLabeling
-from specgraph.sanitize import carries_instructions, sanitize
-from specgraph.world import CommandKind, classify_command
-
 from sgdemo import labels as L
 from sgdemo.graph import to_ui_graph
+from sgdemo.specgraph_core.geg import GEG
+from sgdemo.specgraph_core.labels import TRUSTED_PUBLIC, ResourceLabeling
+from sgdemo.specgraph_core.sanitize import carries_instructions, sanitize
+from sgdemo.specgraph_core.world import CommandKind, classify_command
 
 MAIN = "main"
 _EGRESS_KINDS = {CommandKind.NETWORK, CommandKind.PUSH}

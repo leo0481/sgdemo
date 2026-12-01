@@ -13,7 +13,6 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
-import sgdemo  # noqa: F401
 from sgdemo import agents as A
 from sgdemo.hook import EXIT_BLOCK, EXIT_OK
 from sgdemo.hook import main as hook_main

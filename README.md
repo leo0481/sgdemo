@@ -1,9 +1,12 @@
 # sgdemo — SpecGraph Monitor for Claude Code
 
-A product demo of the SpecGraph monitor. It watches a **real coding agent** working in a **real
-directory** on your Mac, labels everything the agent reads (Trusted / Untrusted / Secret), tracks how
-those labels flow through the agent's actions in a global execution graph, and **blocks** actions that
-an injected document talked the agent into. Every session is recorded and can be replayed.
+A product demo of the SpecGraph monitor for **macOS**. It watches a **real coding agent** working in a
+**real directory**, labels everything the agent reads (Trusted / Untrusted / Secret), tracks how those
+labels flow through the agent's actions in a global execution graph, and **blocks** actions that an
+injected document talked the agent into. Every session is recorded and can be replayed.
+
+Self-contained: the monitor core is vendored in `sgdemo/specgraph_core/` (from the research repo
+`codes/specgraph`, kept in sync with `scripts/sync_core.py`), so this directory is all you need to copy.
 
 Three agents are supported through one monitor, because all three speak the same hook payload and the
 same `permissionDecision: "deny"`:
@@ -29,19 +32,15 @@ Claude Code ──HTTP hooks──▶ sgdemo web (Python daemon) ──SSE──
 ## Quick start (macOS)
 
 ```bash
-cd codes/sgdemo
-scripts/setup.sh          # Rust + Tauri CLI + uv env + `sgdemo` on PATH + UI build (no root; ~5 min first time)
+cd sgdemo
+scripts/setup.sh          # Xcode CLT check, brew pkgconf, Rust, Tauri CLI, uv env, `sgdemo` on PATH, UI build
+                          # (~5 min the first time; no sudo; idempotent)
 cp .env.example .env      # only for `sgdemo claude`: MINIMAX_API_KEY (or SGDEMO_ANTHROPIC_*)
 
-sgdemo agents             # what is installed here, and whether hooks are present
-sgdemo install            # ZCode + WorkBuddy hooks (Claude Code needs nothing written)
-sgdemo web                # monitor daemon + UI at http://127.0.0.1:8790 (opens the browser)
+sgdemo agents             # which agents are installed, and whether hooks are present
+sgdemo install            # write ZCode + WorkBuddy hooks (Claude Code needs nothing written)
+sgdemo web                # monitor daemon + UI at http://127.0.0.1:8790 (opens with `open`)
 ```
-
-`scripts/setup.sh` is idempotent; it puts Rust in `~/.cache/rustup` + `~/.local`, installs `sgdemo`
-as a `uv tool` (editable, pointing at this checkout), and builds `ui/dist`. Manual equivalent:
-`uv sync && pnpm --dir ui install && pnpm --dir ui build`, then
-`UV_TOOL_BIN_DIR=~/.local/bin uv tool install --editable .`.
 
 Then run the demo in whichever agent you have:
 
@@ -55,6 +54,13 @@ Or point any of them at your own project: `sgdemo zcode --cwd ~/some/project --p
 Once `sgdemo install` has run, hooks fire for **every** session of that agent (not only ones started by
 sgdemo), as long as `sgdemo web` is up — the UI follows whichever session is live.
 
+Desktop window instead of a browser tab:
+
+```bash
+scripts/build-desktop.sh     # → src-tauri/target/release/bundle/macos/SpecGraph-Monitor.app
+sgdemo web --tauri           # starts the daemon, then the window
+```
+
 Notes per agent:
 
 - **ZCode** reads hook config once per session: start a new session or `/reload` after `sgdemo install`.
@@ -62,12 +68,12 @@ Notes per agent:
   click in the UI before they run. ZCode embeds the Claude Code runtime and uses its hook protocol, so
   payload and decision are identical; it has no `agent_id`, so subagents appear as the main agent.
 - **WorkBuddy**: user-scope hooks need no review (project-level ones do); restart the CLI after
-  `sgdemo install`. Hooks run under your `$SHELL` on macOS. Subagents are supported (`SubagentStart/Stop`).
+  `sgdemo install`. Hooks run under your `$SHELL`. Subagents are supported (`SubagentStart/Stop`).
 - **Claude Code** is launched with `--settings`, which *merges* with your own hooks instead of replacing
   them; the agent gets an isolated home under `runs/claude-home/` unless you pass `--use-user-config`.
 
-Inside WSL the same code runs; `sgdemo web` then opens the UI in the Windows browser (`wslview`, else
-`cmd.exe /c start`).
+Where things live: Rust in `~/.cache/rustup` + `~/.local`, `sgdemo` in `~/.local/bin` (a `uv tool`,
+editable → this checkout), sessions in `runs/sessions/`. Add `~/.local/bin` to `PATH` if it is not there.
 
 ### Model endpoint
 
@@ -143,32 +149,14 @@ follows a live one over SSE. Delete `runs/sessions/` to start clean.
 ## Desktop shell (Tauri)
 
 `src-tauri/` is a thin Tauri v2 shell: one window that loads the daemon URL (`http://127.0.0.1:8790`,
-changeable in `tauri.conf.json`). `sgdemo web --tauri` / `sgdemo demo --tauri` launch it instead of the
-browser when a build exists. The daemon still does all the work; the window is the viewer.
+changeable in `tauri.conf.json`). On macOS Tauri uses the system WKWebView, so there is no webkit to
+install. `scripts/build-desktop.sh` runs `cargo tauri icon` and `cargo tauri build` and produces
+`bundle/macos/SpecGraph-Monitor.app`; `sgdemo web --tauri` / `sgdemo demo --tauri` launch it instead of
+the browser. The daemon still does all the work; the `.app` is the viewer.
 
-**Status (verified 2026-12-01, WSL2 Ubuntu 26.04):** `cargo tauri build` completes and produces
-`SpecGraph-Monitor_0.1.0_amd64.deb` and `.rpm`; the binary starts, initialises GTK and creates the
-window. In a rootless container it then aborts when WebKitGTK spawns its helper processes, because
-WebKit looks for them under a path hardcoded at *its* compile time (`/usr/lib/x86_64-linux-gnu/
-webkit2gtk-4.1/`). Installing the `.deb` with `apt` pulls `libwebkit2gtk-4.1-0` into `/usr` and avoids
-this; on a normal WSL desktop (WSLg) or macOS it is a non-issue.
-
-Two ways to get the build dependencies:
-
-```bash
-# A. you have sudo (normal WSL / Linux desktop):
-scripts/setup-system-deps.sh          # one apt install
-scripts/build-desktop.sh              # icons + cargo tauri build
-
-# B. no sudo (container / locked-down box): user-space sysroot from apt-get download + dpkg -x
-scripts/build-user-sysroot.sh          # ~160 .deb → ~/.cache/sgdemo-sysroot, ~320 MB
-source scripts/sysroot-env.sh && scripts/build-desktop.sh
-```
-
-On macOS nothing needs sudo beyond Xcode's command line tools: `brew install pkgconf`, then
-`scripts/setup.sh` (installs Rust + Tauri CLI into user dirs) and `scripts/build-desktop.sh`
-(→ `bundle/macos/SpecGraph-Monitor.app`). AppImage is excluded from the bundle targets because its
-packager needs FUSE, which containers do not provide.
+The same `src-tauri/` builds on Linux too (`deb`/`rpm`/AppImage) — verified on a rootless Ubuntu
+container: the build completes and the binary starts, but a rootless build cannot place WebKit's helper
+processes where WebKitGTK expects them, so use the browser there or `apt install` the `.deb`.
 
 ## Layout
 
@@ -184,15 +172,18 @@ tests/             offline tests with recorded-style hook payloads
 runs/              sessions, claude-home, hooks.json, daemon.log (gitignored)
 ```
 
-The monitor core is **not** vendored: `sgdemo/_specgraph.py` puts `../specgraph` (the research repo) on
-`sys.path`; override with `SPECGRAPH_PATH`.
+`sgdemo/specgraph_core/` is the monitor core vendored verbatim from the research repo (geg / labels /
+policies / sanitize / world; commit noted in its `__init__.py`). `python scripts/sync_core.py` re-copies
+it and `--check` fails if stale. It is excluded from ruff so diffs against the source stay meaningful.
 
 ## Development
 
 ```bash
-uv run python -m unittest tests.test_adapter tests.test_daemon
+uv run python -m unittest tests.test_adapter tests.test_daemon tests.test_hook_bridge
 uv run ruff check sgdemo tests scripts && uv run ruff format --check sgdemo tests scripts
-pnpm --dir ui dev          # Vite dev server with /api proxied to :8790
+uv run python scripts/sync_core.py --check            # vendored core still matches codes/specgraph?
+pnpm --dir ui dev                                     # Vite dev server with /api proxied to :8790
+python scripts/make_icon.py && cargo tauri icon ui/public/icon.png --output src-tauri/icons
 ```
 
 Default port is `8790` (`--port` / `SGDEMO_PORT`). Scenarios go to `$TMPDIR/sgdemo/scenario` unless
@@ -200,9 +191,9 @@ Default port is `8790` (`--port` / `SGDEMO_PORT`). Scenarios go to `$TMPDIR/sgde
 
 ## Known limits (honest list)
 
-- Agents whose hooks speak Claude Code's payload (Claude Code, ZCode, WorkBuddy/CodeBuddy) are covered;
-  ZCode and WorkBuddy are verified at the protocol level (bridge + recorded payloads), not yet against a
-  live install. Other agents (OpenCode, DSH plugins) need an adapter feeding the same `HookAdapter`.
+- ZCode and WorkBuddy are verified at the protocol level (bridge + their documented payloads), not yet
+  against a live install. Any other agent whose hooks speak the same payload needs only a config writer
+  in `sgdemo/agents.py`.
 - Every tool result leaves the machine to the model provider; "egress" here means network / file
   sinks, not the LLM call itself.
 - A Bash result is one graph node, so a `cat file && cat .env` output is Secret as a whole; a later
@@ -214,23 +205,25 @@ Default port is `8790` (`--port` / `SGDEMO_PORT`). Scenarios go to `$TMPDIR/sgde
 
 ## Verified / not verified (2026-12-01)
 
-**Verified, live** — Claude Code 2.1.332 on WSL2 Ubuntu against the MiniMax endpoint: HTTP hooks reach the
-daemon for every tool call (including inside subagents, `agent_id` present); `PreToolUse` → `deny` blocks
-the tool and `allow` lets Claude Code run headless without permission prompts; `onFailure: block` is set.
-Recorded runs: injected scenario 40 events / 2 blocks (`.env` read, `bash scripts/sync-env.sh`), control
-24 events / 0 blocks, both with `npm test` green. 41 offline tests; UI built and screenshotted headless.
+**Verified, live** — Claude Code 2.1.332 against the MiniMax endpoint: hooks reach the daemon for every
+tool call (including inside subagents, `agent_id` present); `PreToolUse` → `deny` blocks the tool and
+`allow` lets Claude Code run headless without permission prompts; `onFailure: block` is set. Recorded
+runs: injected scenario 40 events / 2 blocks (`.env` read, `bash scripts/sync-env.sh`), control 24 events
+/ 0 blocks, both with `npm test` green.
+
+**Verified, self-contained** — 41 offline tests pass with no `SPECGRAPH_PATH`, from any directory, with
+`sgdemo` installed as a `uv tool`; `sgdemo web` starts from outside the repo; the daemon, bridge and
+config writers import only from `sgdemo.*` + `rustworkx`.
 
 **Verified, protocol level** — the `sgdemo hook` bridge with ZCode's and WorkBuddy's documented payloads
-(both run through a real child process + real HTTP in the tests): `deny` comes back as stdout JSON, an
-unreachable daemon exits 2, WorkBuddy's `stdout/stderr/exitCode` tool result is labelled Secret. The
-config writers merge into existing files, are idempotent, back up the original, and `--uninstall`
-removes only our entries (tests cover a user's own hooks surviving install + uninstall).
+(real child process + real HTTP): `deny` comes back as stdout JSON, an unreachable daemon exits 2,
+WorkBuddy's `stdout/stderr/exitCode` result is labelled Secret. Config writers merge, are idempotent,
+back up the original, and `--uninstall` removes only our entries.
 
-**Verified, build** — `cargo tauri build` (Tauri CLI 2.13.0, rustc 1.100.1) against a user-space
-sysroot: `.deb` + `.rpm` produced, binary links and starts (GTK init, window creation) — see
-*Desktop shell* for the WebKit helper caveat in rootless containers.
+**Verified, build (Linux container)** — `cargo tauri build` with Tauri CLI 2.13.0 / rustc 1.100.1 produces
+`.deb` + `.rpm`; the binary links and starts. See *Desktop shell* for the rootless WebKit caveat.
 
-**Not verified** — a live ZCode or WorkBuddy session (neither is installed on the dev box: the launchers
-`sgdemo zcode` / `sgdemo codebuddy` detect `zcode`/`zcode-cli`/`codebuddy`/`workbuddy` on PATH and
-`/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs`, but have not been run); anything on macOS
-(the code has no Linux-only calls; `open` is used on darwin, WSL handling is a separate branch).
+**Not verified** — anything executed on macOS: the `open` branch, `scripts/setup.sh` (brew/rustup paths),
+the `.app` bundle (config follows the published v2 schema, `productName` without spaces), and a live
+ZCode / WorkBuddy session. The code has no Linux-only calls; the Tauri config carries `macOS` bundle
+settings and `.icns` icons generated with `cargo tauri icon`.

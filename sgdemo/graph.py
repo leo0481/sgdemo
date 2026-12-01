@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from specgraph.geg import GEG
+from sgdemo.specgraph_core.geg import GEG
 
 MAX_FIELD = 240
 

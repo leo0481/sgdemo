@@ -1,9 +1,8 @@
-"""SpecGraph product demo: live monitoring of Claude Code via HTTP hooks, replay, Tauri shell."""
+"""SpecGraph product demo: live monitoring of coding agents via hooks, replay, desktop shell.
 
-from sgdemo._specgraph import ensure_specgraph
+Self-contained: the monitor core lives in ``sgdemo.specgraph_core`` (vendored from codes/specgraph).
+"""
 
 __version__ = "0.1.0"
 
-ensure_specgraph()
-
-__all__ = ["__version__", "ensure_specgraph"]
+__all__ = ["__version__"]

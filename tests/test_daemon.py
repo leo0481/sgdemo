@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 import json
-import subprocess
 import tempfile
 import unittest
-import unittest.mock
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-import sgdemo  # noqa: F401
 from sgdemo.daemon import Monitor, create_app
 from sgdemo.store import SessionStore
 
@@ -183,32 +180,5 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class WslOpenTest(unittest.TestCase):
-    def test_is_wsl_reads_proc_version(self) -> None:
-        from sgdemo import cli
-
-        with unittest.mock.patch.object(Path, "read_text", return_value="Linux version 6.6 (Microsoft)"):
-            self.assertTrue(cli.is_wsl())
-        with unittest.mock.patch.object(Path, "read_text", return_value="Linux version 6.6"):
-            self.assertFalse(cli.is_wsl())
-        with unittest.mock.patch.object(Path, "read_text", side_effect=OSError):
-            self.assertFalse(cli.is_wsl())
-
-    def test_windows_browser_tried_before_webbrowser(self) -> None:
-        from sgdemo import cli
-
-        calls: list[list[str]] = []
-
-        def fake_run(cmd, **_kw):
-            calls.append(cmd)
-            return subprocess.CompletedProcess(cmd, 0)
-
-        with (
-            unittest.mock.patch.object(cli, "is_wsl", return_value=True),
-            unittest.mock.patch.object(cli.shutil, "which", lambda n: "/usr/bin/" + n),
-            unittest.mock.patch.object(cli.subprocess, "run", side_effect=fake_run),
-            unittest.mock.patch.object(cli.webbrowser, "open") as wb,
-        ):
-            cli.open_ui("http://127.0.0.1:8790", tauri=False)
-        self.assertEqual(calls[0], ["wslview", "http://127.0.0.1:8790"])
-        wb.assert_not_called()
+if __name__ == "__main__":
+    unittest.main()

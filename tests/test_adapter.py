@@ -6,7 +6,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import sgdemo  # noqa: F401  (bootstraps the specgraph path)
 from sgdemo.adapter import HookAdapter
 
 README = (

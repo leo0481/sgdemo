@@ -13,16 +13,16 @@ import shlex
 from dataclasses import dataclass
 from typing import Any
 
-from specgraph.labels import (
+from sgdemo.specgraph_core.labels import (
     PUBLIC_UNTRUSTED,
     SECRET_TRUSTED,
     TRUSTED_PUBLIC,
     Label,
     ResourceLabeling,
 )
-from specgraph.policies import effectful_tokens
-from specgraph.sanitize import carries_instructions
-from specgraph.world import CommandKind, ToolCall, classify_command
+from sgdemo.specgraph_core.policies import effectful_tokens
+from sgdemo.specgraph_core.sanitize import carries_instructions
+from sgdemo.specgraph_core.world import CommandKind, ToolCall, classify_command
 
 # Claude Code tool -> the P0 harness tool name that ``effectful_tokens`` understands.
 TOOL_ALIASES: dict[str, str] = {
