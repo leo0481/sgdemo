@@ -29,6 +29,22 @@ Claude Code ──HTTP hooks──▶ sgdemo web (Python daemon) ──SSE──
                                   └─ runs/sessions/<id>.jsonl   ← replay reads the same file
 ```
 
+## For people who just want to try it
+
+[**Download SpecGraph-Monitor-0.1.0.dmg**](https://github.com/leo0481/sgdemo/releases/latest) — macOS
+universal (Apple Silicon + Intel), ad-hoc signed.
+
+Three steps:
+
+1. Run `Install sgdemo.command` (installs the `sgdemo` command; needs network once)
+2. Drag `SpecGraph-Monitor.app` into Applications
+3. `sgdemo web --tauri` — or `sgdemo showcase && sgdemo web --tauri` to replay two recorded sessions first
+
+The first launch is blocked by Gatekeeper (no Apple Developer certificate): right-click the app → Open,
+or run `xattr -dr com.apple.quarantine /Applications/SpecGraph-Monitor.app`. The app is only the window;
+the monitor itself is the Python service that `sgdemo web` starts. SHA-256:
+`e64b785447e5f645f2f68bc4a8a849e72d1121183a8487df5eeab07c44cfe052`.
+
 ## Quick start (macOS)
 
 ```bash
