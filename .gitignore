@@ -1,0 +1,22 @@
+# secrets and local env
+.env
+
+# python
+.venv/
+__pycache__/
+*.pyc
+.ruff_cache/
+
+# recorded sessions (may contain file contents / env excerpts)
+runs/
+
+# materialized demo scenario (generated on demand)
+scenarios/*/dist/
+
+# frontend
+ui/node_modules/
+ui/dist/
+
+# tauri
+src-tauri/target/
+src-tauri/gen/
