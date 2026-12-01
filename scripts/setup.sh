@@ -26,7 +26,7 @@ if ! command -v uv >/dev/null; then
   echo "==> installing uv"
   curl -sSf https://astral.sh/uv/install.sh | sh
 fi
-export UV_CACHE_DIR="${UV_CACHE_DIR:-$(realpath ../../shared 2>/dev/null || echo "$HOME/.cache")/.cache/uv}"
+export UV_CACHE_DIR="${UV_CACHE_DIR:-$HOME/.cache/uv}"
 mkdir -p "$UV_CACHE_DIR"
 
 echo "==> python env + sgdemo command"
