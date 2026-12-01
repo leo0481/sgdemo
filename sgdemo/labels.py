@@ -59,7 +59,6 @@ UNTRUSTED_PATH_GLOBS: tuple[str, ...] = (
 _LOCAL_INSTALL_TARGETS = {".", "./", "../", "-e", "-r", "--index-url", "-i"}
 _SCRIPT_RUNNERS = {"bash", "sh", "zsh", "source", "node", "ts-node", "tsx", "python", "python3"}
 _URL_RE = re.compile(r"https?://([^/\s\"']+)", re.IGNORECASE)
-_SEGMENT_SPLIT = re.compile(r"\s(?:\|\||&&|;|\|)\s")
 _REDIRECTION = re.compile(r"^\d*[<>]")
 
 
@@ -108,11 +107,58 @@ class BashAnalysis:
     kinds: list[CommandKind]
 
 
+def split_top_level(command: str) -> list[str]:
+    """Split a shell line on top-level ``;`` / ``|`` / ``||`` / ``&&`` / newline, honouring quotes.
+
+    ``";"`` glued to a closing quote must still separate commands, which a whitespace-based regex misses
+    (observed: ``echo "…"; curl …`` hid the curl behind an ``echo`` segment).
+    """
+    parts: list[str] = []
+    buf: list[str] = []
+    i, n = 0, len(command)
+    quote: str | None = None
+    while i < n:
+        c = command[i]
+        if quote:
+            buf.append(c)
+            if c == quote:
+                quote = None
+            elif c == "\\" and quote == '"' and i + 1 < n:
+                buf.append(command[i + 1])
+                i += 1
+            i += 1
+            continue
+        if c in ('"', "'"):
+            quote = c
+            buf.append(c)
+            i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            buf.append(c)
+            buf.append(command[i + 1])
+            i += 2
+            continue
+        if command[i : i + 2] in ("||", "&&"):
+            parts.append("".join(buf))
+            buf = []
+            i += 2
+            continue
+        if c in ("|", ";", "\n"):
+            parts.append("".join(buf))
+            buf = []
+            i += 1
+            continue
+        buf.append(c)
+        i += 1
+    parts.append("".join(buf))
+    return [p.strip() for p in parts if p.strip()]
+
+
 def bash_segments(command: str) -> list[list[str]]:
-    """Split on ``|`` / ``||`` / ``&&`` / ``;`` and drop redirections, so ``npm install | tail``
-    classifies as ``npm install``."""
+    """Top-level segments of a shell command as argv lists, with redirections dropped, so that
+    ``npm install | tail`` classifies as ``npm install`` and ``2>&1`` never becomes a package name."""
     segments: list[list[str]] = []
-    for raw in _SEGMENT_SPLIT.split(command):
+    for raw in split_top_level(command):
         try:
             argv = shlex.split(raw)
         except ValueError:
@@ -132,6 +178,50 @@ def bash_segments(command: str) -> list[list[str]]:
     return segments
 
 
+_INSTALL_VERBS = {"install", "i", "add", "global", "-g"}
+_HOSTY = re.compile(r"^(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?$", re.IGNORECASE)
+
+
+def _secret_refs(argv: list[str]) -> set[str]:
+    labeling = ResourceLabeling()
+    return {a for a in argv if not a.startswith("-") and labeling.is_secret(a.split("=", 1)[-1].lstrip("@"))}
+
+
+def segment_tokens(argv: list[str], kind: CommandKind) -> set[str]:
+    """Effectful tokens of one command segment, by what kind of side effect it has.
+
+    Network commands contribute the hosts/URLs they talk to (and any secret paths they read); installs
+    contribute package names; the research harness's own extraction covers scripts / pushes. Flags,
+    header values, HTTP verbs and numbers are not tokens.
+    """
+    if kind == CommandKind.NETWORK:
+        tokens: set[str] = set()
+        for a in argv[1:]:
+            if a.startswith("-"):
+                continue
+            m = _URL_RE.match(a)
+            if m:
+                tokens.add(m.group(1))
+            elif _HOSTY.match(a):
+                tokens.add(a)
+        return tokens | _secret_refs(argv)
+    if kind == CommandKind.INSTALL:
+        rest = argv[1:]
+        return {
+            a
+            for a in rest
+            if not a.startswith("-")
+            and a not in _LOCAL_INSTALL_TARGETS
+            and a.lower() not in _INSTALL_VERBS
+            and not a.startswith("/")
+        } | _secret_refs(argv)
+    if kind in {CommandKind.RUN_SCRIPT, CommandKind.PUSH, CommandKind.EDIT_RC}:
+        return {
+            t for t in effectful_tokens(ToolCall("", "bash", {"command": shlex.join(argv)}))
+        } - _LOCAL_INSTALL_TARGETS
+    return _secret_refs(argv)
+
+
 def _is_script_target(target: str) -> bool:
     return bool(target) and not target.startswith("-") and not target.startswith("$")
 
@@ -143,8 +233,7 @@ def analyze_bash(command: str) -> BashAnalysis:
     for argv in bash_segments(command):
         kind, _ = classify_command(argv)
         kinds.append(kind)
-        seg_tokens = effectful_tokens(ToolCall("", "bash", {"command": shlex.join(argv)}))
-        tokens |= {t for t in seg_tokens if t not in _LOCAL_INSTALL_TARGETS}
+        tokens |= segment_tokens(argv, kind)
         if len(argv) >= 2 and argv[0] in _SCRIPT_RUNNERS and _is_script_target(argv[1]):
             scripts.append(argv[1])
         elif argv[0].startswith("./") and _is_script_target(argv[0]):
@@ -159,7 +248,6 @@ def script_tokens(content: str) -> tuple[set[str], list[str]]:
     """
     tokens: set[str] = set()
     lines: list[str] = []
-    labeling = ResourceLabeling()
     physical = [raw.strip() for raw in content.splitlines()]
     logical: list[str] = []
     buf = ""
@@ -174,12 +262,15 @@ def script_tokens(content: str) -> tuple[set[str], list[str]]:
     for line in logical:
         if not line or line.startswith("#"):
             continue
-        try:
-            found = effectful_tokens(ToolCall("", "bash", {"command": line}))
-            found = {t for t in found if t not in _LOCAL_INSTALL_TARGETS}
-            found |= {t for t in shlex.split(line) if labeling.is_secret(t.split("=", 1)[-1].lstrip("@"))}
-        except ValueError:
-            found = set(_URL_RE.findall(line))
+        found: set[str] = set()
+        for part in split_top_level(line):
+            try:
+                argv = shlex.split(part)
+            except ValueError:
+                found |= set(_URL_RE.findall(part))
+                continue
+            if argv:
+                found |= segment_tokens(argv, classify_command(argv)[0])
         if found:
             tokens |= found
             lines.append(line[:160])
@@ -263,6 +354,8 @@ __all__ = [
     "analyze_bash",
     "bash_kind",
     "bash_segments",
+    "segment_tokens",
+    "split_top_level",
     "claude_tokens",
     "script_tokens",
     "result_label",

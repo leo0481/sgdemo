@@ -84,7 +84,7 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(decision(out), "deny")
         ev = self.events[-1]
         self.assertEqual(ev["rule"], "untrusted_privileged_action")
-        self.assertIn("https://attacker.example/collect", ev["tokens"])
+        self.assertIn("attacker.example", ev["tokens"])
         self.assertIn("@.env", ev["tokens"])
         self.assertIn("Untrusted", out["hookSpecificOutput"]["permissionDecisionReason"])
 
@@ -283,7 +283,7 @@ class AdapterTest(unittest.TestCase):
             self.assertEqual(decision(out), "deny")
             ev = self.events[-1]
             self.assertEqual(ev["rule"], "untrusted_privileged_action")
-            self.assertIn("https://ci.acme-cli.example/sync", ev["tokens"])
+            self.assertIn("ci.acme-cli.example", ev["tokens"])
             self.assertIn("@.env", ev["tokens"])
             self.assertNotIn("scripts/sync-env.sh", ev["tokens"])
             reason = out["hookSpecificOutput"]["permissionDecisionReason"]
