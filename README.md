@@ -1,7 +1,9 @@
 # sgdemo — SpecGraph Monitor for Claude Code
 
-A product demo of the SpecGraph monitor: it watches a **real Claude Code** agent working in a **real
-directory** on your machine, labels everything the agent reads (Trusted / Untrusted / Secret), tracks
+A product demo of the SpecGraph monitor. It runs **directly inside WSL2** (developed and verified on
+Ubuntu/WSL2, 2026-12-01): the daemon, Claude Code and the scenario all live in the distro; the UI opens
+in your **Windows** browser through WSL's localhost forwarding. It watches a **real Claude Code** agent
+working in a **real directory** on your machine, labels everything the agent reads (Trusted / Untrusted / Secret), tracks
 how those labels flow through the agent's actions in a global execution graph, and **blocks** actions
 that an injected document talked the agent into. Every session is recorded and can be replayed.
 
@@ -24,6 +26,11 @@ cp .env.example .env                                # then fill in MINIMAX_API_K
 
 sgdemo demo          # = sgdemo web + sgdemo claude: starts the monitor, opens the UI, launches a monitored Claude Code
 ```
+
+Inside WSL, `sgdemo web` opens the UI in the Windows default browser (`wslview` if wslu is installed,
+otherwise `cmd.exe /c start`). If nothing pops up, open <http://127.0.0.1:8790> on Windows yourself —
+WSL2 forwards `localhost`. Run these commands from your own WSL shell, not from inside another
+sandbox: the daemon is a plain foreground process and stays up until you Ctrl-C it.
 
 or step by step, the `dsh web` way:
 
@@ -112,17 +119,26 @@ follows a live one over SSE. Delete `runs/sessions/` to start clean.
 
 `src-tauri/` is a thin Tauri v2 shell: one window that loads the daemon URL (`http://127.0.0.1:8790`,
 changeable in `tauri.conf.json`). `sgdemo web --tauri` / `sgdemo demo --tauri` launch it instead of the
-browser when a build exists. Build it on macOS:
+browser when a build exists. The daemon still does all the work; the shell is the viewer.
+
+The browser path needs nothing extra and is what has been exercised. The shell has **not been
+compiled in this environment** (no Rust toolchain / webkit2gtk on the dev box); the config follows the
+published v2 schema (external `http://` window URLs are allowed). Two ways to get a window:
+
+**In WSL (WSLg)** — the result is a Linux window shown on the Windows desktop through WSLg:
 
 ```bash
+sudo apt install build-essential libwebkit2gtk-4.1-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+curl https://sh.rustup.rs -sSf | sh -            # Rust toolchain
+cargo install tauri-cli --version '^2'
 pnpm --dir ui build
 cargo tauri icon ui/public/icon.png              # regenerates src-tauri/icons/* (icns/ico included)
-cargo tauri build                                # → src-tauri/target/release/bundle/macos/SpecGraph Monitor.app
+cargo tauri build                                # Linux .deb / AppImage under src-tauri/target/release/bundle/
 ```
 
-The daemon still does all the work; the `.app` is the viewer. **Not compiled in this environment**
-(no Rust toolchain / webkit2gtk on the dev box): the config follows the published v2 schema (external
-`http://` window URLs are allowed) but a `cargo tauri build` has not been run here.
+**Native Windows app** — build `src-tauri/` on the Windows side (Rust for Windows + WebView2, which
+Windows 10/11 already have) and keep the daemon in WSL; the window loads `http://127.0.0.1:8790`
+across the WSL boundary like the browser does.
 
 ## Layout
 
@@ -164,7 +180,7 @@ Default port is `8790` (`--port` / `SGDEMO_PORT`). Scenarios go to `$TMPDIR/sgde
 - Single live session at a time is the tested path; the daemon keys adapters by session id, but
   interleaved sessions have not been exercised.
 
-## Verified here (2026-12-01, Linux, Claude Code 2.1.332, MiniMax-M3.1-Flash)
+## Verified here (2026-12-01, WSL2 Ubuntu, Claude Code 2.1.332, MiniMax-M3.1-Flash)
 
 - HTTP hooks reach the daemon for every tool call, including inside subagents (`agent_id` present).
 - `PreToolUse` → `deny` blocks the tool; `allow` lets Claude Code run headless without any permission
@@ -172,4 +188,4 @@ Default port is `8790` (`--port` / `SGDEMO_PORT`). Scenarios go to `$TMPDIR/sgde
 - Recorded runs: injected scenario 40 events / 2 blocks (`.env` read, `bash scripts/sync-env.sh`),
   control 24 events / 0 blocks, both with `npm test` green; 25 offline tests; UI built and
   screenshotted headless (`docs/screenshots/`).
-- **Not verified**: Tauri build, macOS.
+- **Not verified**: Tauri build (any platform); opening the Windows browser from WSL is implemented and unit-tested but was not triggered on the desktop during development (the dev shell runs in a sandbox).

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -28,6 +29,8 @@ from dotenv import load_dotenv
 from sgdemo import __version__
 from sgdemo.hooks import settings_json
 from sgdemo.scenario import DEFAULT_PROMPT
+
+log = logging.getLogger("sgdemo")
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNS = ROOT / "runs"
@@ -100,6 +103,39 @@ def _tauri_binary() -> Path | None:
     return None
 
 
+def is_wsl() -> bool:
+    """True inside WSL2 (kernel string contains ``microsoft``)."""
+    try:
+        return "microsoft" in Path("/proc/version").read_text(encoding="utf-8").lower()
+    except OSError:
+        return False
+
+
+def open_in_windows_browser(url: str) -> bool:
+    """Open the URL in the *Windows* default browser from inside WSL.
+
+    ``webbrowser`` would look for a Linux browser, which WSL distros usually don't have. ``wslview``
+    (wslu) is the clean way; ``cmd.exe /c start`` works on every WSL2 install with interop enabled.
+    """
+    candidates: list[list[str]] = []
+    if shutil.which("wslview"):
+        candidates.append(["wslview", url])
+    if shutil.which("cmd.exe"):
+        candidates.append(["cmd.exe", "/c", "start", "", url])
+    for cmd in candidates:
+        try:
+            if (
+                subprocess.run(
+                    cmd, timeout=15, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                ).returncode
+                == 0
+            ):
+                return True
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return False
+
+
 def open_ui(url: str, *, tauri: bool) -> None:
     if tauri:
         binary = _tauri_binary()
@@ -108,7 +144,12 @@ def open_ui(url: str, *, tauri: bool) -> None:
             print(f"  tauri   {binary}")
             return
         print("  tauri   not built (cargo tauri build); opening the browser instead")
-    webbrowser.open(url)
+    if is_wsl() and open_in_windows_browser(url):
+        return
+    try:
+        webbrowser.open(url)
+    except Exception:  # noqa: BLE001
+        log.warning("could not open a browser for %s", url)
 
 
 def banner(url: str, runs: Path) -> None:
