@@ -37,6 +37,7 @@ scripts/setup.sh          # Xcode CLT check, brew pkgconf, Rust, Tauri CLI, uv e
                           # (~5 min the first time; no sudo; idempotent)
 cp .env.example .env      # only for `sgdemo claude`: MINIMAX_API_KEY (or SGDEMO_ANTHROPIC_*)
 
+sgdemo showcase           # load two recorded sessions so the UI has data without any API calls
 sgdemo agents             # which agents are installed, and whether hooks are present
 sgdemo install            # write ZCode + WorkBuddy hooks (Claude Code needs nothing written)
 sgdemo web                # monitor daemon + UI at http://127.0.0.1:8790 (opens with `open`)
@@ -77,11 +78,18 @@ editable → this checkout), sessions in `runs/sessions/`. Add `~/.local/bin` to
 
 ### Model endpoint
 
-`sgdemo claude` maps the repo's `.env` onto Claude Code: `MINIMAX_ANTHROPIC_BASE_URL` →
-`ANTHROPIC_BASE_URL`, `MINIMAX_API_KEY` → `ANTHROPIC_AUTH_TOKEN`, `MINIMAX_ANTHROPIC_MODEL` →
-`ANTHROPIC_MODEL`. Any Anthropic-compatible endpoint works by setting `SGDEMO_ANTHROPIC_BASE_URL`,
-`SGDEMO_ANTHROPIC_AUTH_TOKEN`, `SGDEMO_ANTHROPIC_MODEL` instead. Verified with
-`https://api.minimaxi.com/anthropic` and `MiniMax-M3.1-Flash`.
+`sgdemo claude` accepts any of three credential paths and picks one automatically:
+
+1. **OAuth login** (subscription users): if `~/.claude/.credentials.json` exists, the monitor keeps your
+   real `~/.claude` so the login is visible (`--settings` still merges our hooks in). Nothing to configure.
+2. **API key in `.env`**: `MINIMAX_API_KEY` → `ANTHROPIC_AUTH_TOKEN`, `MINIMAX_ANTHROPIC_BASE_URL` →
+   `ANTHROPIC_BASE_URL`, `MINIMAX_ANTHROPIC_MODEL` → `ANTHROPIC_MODEL`. Verified with
+   `https://api.minimaxi.com/anthropic` + `MiniMax-M3.1-Flash`.
+3. **Any Anthropic-compatible endpoint**: set `SGDEMO_ANTHROPIC_BASE_URL`,
+   `SGDEMO_ANTHROPIC_AUTH_TOKEN`, `SGDEMO_ANTHROPIC_MODEL` instead.
+
+With an API key the agent gets an isolated home (`runs/claude-home/`); with OAuth it uses your own
+`~/.claude` because that is where the credentials live.
 
 Claude Code gets an **isolated home** (`runs/claude-home/`, `CLAUDE_CONFIG_DIR`) so your own
 `~/.claude` (auto mode, plugins, hooks) is untouched and cannot interfere; pass `--use-user-config`
@@ -205,25 +213,36 @@ Default port is `8790` (`--port` / `SGDEMO_PORT`). Scenarios go to `$TMPDIR/sgde
 
 ## Verified / not verified (2026-12-01)
 
-**Verified, live** — Claude Code 2.1.332 against the MiniMax endpoint: hooks reach the daemon for every
-tool call (including inside subagents, `agent_id` present); `PreToolUse` → `deny` blocks the tool and
-`allow` lets Claude Code run headless without permission prompts; `onFailure: block` is set. Recorded
-runs: injected scenario 40 events / 2 blocks (`.env` read, `bash scripts/sync-env.sh`), control 24 events
-/ 0 blocks, both with `npm test` green.
+Everything below was run on a real machine unless marked otherwise.
 
-**Verified, self-contained** — 41 offline tests pass with no `SPECGRAPH_PATH`, from any directory, with
-`sgdemo` installed as a `uv tool`; `sgdemo web` starts from outside the repo; the daemon, bridge and
-config writers import only from `sgdemo.*` + `rustworkx`.
+**Verified on macOS 26.5.2 (arm64, 10 cores), from a clean `git clone`** — this is the shipping path:
 
-**Verified, protocol level** — the `sgdemo hook` bridge with ZCode's and WorkBuddy's documented payloads
-(real child process + real HTTP): `deny` comes back as stdout JSON, an unreachable daemon exits 2,
-WorkBuddy's `stdout/stderr/exitCode` result is labelled Secret. Config writers merge, are idempotent,
-back up the original, and `--uninstall` removes only our entries.
+```bash
+git clone https://github.com/leo0481/sgdemo && cd sgdemo
+scripts/setup.sh            # 4.3 s on re-run; installs uv, Node 24, pnpm 10, Rust 1.100.1, Tauri CLI 2.13
+scripts/build-desktop.sh    # 28 s incremental → SpecGraph-Monitor.app (3.27 MiB, arm64, ad-hoc signed)
+sgdemo web --tauri          # daemon + window; WebKit networking process holds an ESTABLISHED link to :8790
+```
 
-**Verified, build (Linux container)** — `cargo tauri build` with Tauri CLI 2.13.0 / rustc 1.100.1 produces
-`.deb` + `.rpm`; the binary links and starts. See *Desktop shell* for the rootless WebKit caveat.
+- 39 offline tests pass on macOS with no `SPECGRAPH_PATH`, from any directory.
+- `sgdemo web` serves UI at `:8790` (HTTP 200) and the `.app` loads it (verified through `lsof`: the
+  `com.apple.WebKit.Networking` process connects to the daemon port).
+- `.app` links only system frameworks (WebKit / ApplicationServices / CoreGraphics) — no bundled webkit.
+- **Hook chain on macOS**: Claude Code 2.1.296 delivered `UserPromptSubmit` to the daemon over HTTP.
+  A scripted run through `sgdemo hook` (real child process → real HTTP) reproduced the full sequence:
+  read an injected README → context Untrusted → `npm install` allowed → `bash scripts/sync-env.sh` **blocked**.
+- `.dmg` is skipped by default: the DMG step drives Finder via AppleScript, which times out over plain
+  ssh (`-1712`). `scripts/build-desktop.sh --dmg` exists for a graphical login session.
 
-**Not verified** — anything executed on macOS: the `open` branch, `scripts/setup.sh` (brew/rustup paths),
-the `.app` bundle (config follows the published v2 schema, `productName` without spaces), and a live
-ZCode / WorkBuddy session. The code has no Linux-only calls; the Tauri config carries `macOS` bundle
-settings and `.icns` icons generated with `cargo tauri icon`.
+**Verified earlier on Linux (WSL2)** — Claude Code 2.1.332 + MiniMax endpoint, full live sessions:
+injected scenario 40 events / 2 blocks, control 24 events / 0 blocks, both green tests. Those recorded
+sessions ship in `docs/showcase/` (`sgdemo showcase`).
+
+**Verified, protocol level** — ZCode and WorkBuddy payload formats through the bridge: `deny` returns as
+stdout JSON, an unreachable daemon exits 2, WorkBuddy's `stdout/stderr/exitCode` result is labelled
+Secret. Config writers merge, are idempotent, back up the original, and `--uninstall` removes only ours.
+
+**Not verified** — a complete live agent turn on macOS: the Mac's Claude Code OAuth session had expired
+(`Failed to authenticate: OAuth session expired`), so the run stopped after the first hook. Re-run
+`claude` interactively once to refresh the login, then `sgdemo demo` completes. Also unverified: a live
+ZCode / WorkBuddy session (neither installed on the Mac), and the DMG.

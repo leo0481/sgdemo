@@ -9,6 +9,7 @@ Start like ``dsh web``::
     sgdemo zcode              # launch ZCode in the demo scenario, monitored
     sgdemo codebuddy          # launch WorkBuddy / CodeBuddy Code CLI, monitored
     sgdemo agents             # what is installed on this machine
+    sgdemo showcase           # load two recorded sessions to replay in the UI
 """
 
 from __future__ import annotations
@@ -342,6 +343,31 @@ def cmd_codebuddy(args: argparse.Namespace) -> int:
     return _launch_agent(args, _find_codebuddy_cli, "codebuddy")
 
 
+def cmd_showcase(args: argparse.Namespace) -> int:
+    """Copy the recorded demo sessions into runs/sessions so the UI has something to replay."""
+    import shutil as _shutil
+
+    src = ROOT / "docs" / "showcase"
+    files = sorted(src.glob("*.jsonl"))
+    if not files:
+        print(f"no recorded sessions in {src}", file=sys.stderr)
+        return 1
+    dest = RUNS / "sessions"
+    dest.mkdir(parents=True, exist_ok=True)
+    for f in files:
+        first = f.open(encoding="utf-8").readline()
+        try:
+            sid = str(json.loads(first)["session"])
+        except (json.JSONDecodeError, KeyError):
+            sid = f.stem
+        target = dest / f"{sid}.jsonl"
+        _shutil.copyfile(f, target)
+        n = sum(1 for _ in f.open(encoding="utf-8"))
+        print(f"  {f.name:14s} -> {target.name}  ({n} events)")
+    print("\nreplay them with:  sgdemo web    (then pick a session in the UI)")
+    return 0
+
+
 # ------------------------------------------------------------------ parser
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="sgdemo", description="SpecGraph monitor demo for Claude Code")
@@ -427,6 +453,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     a = sub.add_parser("agents", help="show which agents are installed and whether hooks are present")
     a.set_defaults(fn=cmd_agents)
+
+    sc = sub.add_parser("showcase", help="load the recorded demo sessions so the UI has data to replay")
+    sc.set_defaults(fn=cmd_showcase)
     return p
 
 
