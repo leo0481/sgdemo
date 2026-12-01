@@ -35,7 +35,8 @@ Claude Code ──HTTP hooks──▶ sgdemo web (Python daemon) ──SSE──
 cd sgdemo
 scripts/setup.sh          # Xcode CLT check, brew pkgconf, Rust, Tauri CLI, uv env, `sgdemo` on PATH, UI build
                           # (~5 min the first time; no sudo; idempotent)
-cp .env.example .env      # only for `sgdemo claude`: MINIMAX_API_KEY (or SGDEMO_ANTHROPIC_*)
+# credentials for `sgdemo claude` (skip if your Claude Code already has a provider):
+#   ccsw sw claude minimax        ← or cp .env.example .env and fill MINIMAX_API_KEY
 
 sgdemo showcase           # load two recorded sessions so the UI has data without any API calls
 sgdemo agents             # which agents are installed, and whether hooks are present
@@ -78,18 +79,20 @@ editable → this checkout), sessions in `runs/sessions/`. Add `~/.local/bin` to
 
 ### Model endpoint
 
-`sgdemo claude` accepts any of three credential paths and picks one automatically:
+`sgdemo claude` picks credentials automatically, in this order:
 
-1. **OAuth login** (subscription users): if `~/.claude/.credentials.json` exists, the monitor keeps your
-   real `~/.claude` so the login is visible (`--settings` still merges our hooks in). Nothing to configure.
-2. **API key in `.env`**: `MINIMAX_API_KEY` → `ANTHROPIC_AUTH_TOKEN`, `MINIMAX_ANTHROPIC_BASE_URL` →
-   `ANTHROPIC_BASE_URL`, `MINIMAX_ANTHROPIC_MODEL` → `ANTHROPIC_MODEL`. Verified with
+1. **A provider already configured for Claude Code** — e.g. `ccsw sw claude minimax`, which writes
+   `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_MODEL` into `~/.claude/settings.json`.
+   Nothing to configure here; this is the simplest path on a machine where you already use Claude Code.
+   Also covers an **OAuth login** (`~/.claude/.credentials.json`).
+   In both cases the monitor keeps your real `~/.claude` (an isolated home would hide the credentials);
+   `--settings` still merges our hooks in on top of yours.
+2. **API key in this repo's `.env`** — `MINIMAX_API_KEY` → `ANTHROPIC_AUTH_TOKEN`,
+   `MINIMAX_ANTHROPIC_BASE_URL` → `ANTHROPIC_BASE_URL`, `MINIMAX_ANTHROPIC_MODEL` → `ANTHROPIC_MODEL`.
+   The agent then gets an isolated home under `runs/claude-home/`. Verified with
    `https://api.minimaxi.com/anthropic` + `MiniMax-M3.1-Flash`.
-3. **Any Anthropic-compatible endpoint**: set `SGDEMO_ANTHROPIC_BASE_URL`,
-   `SGDEMO_ANTHROPIC_AUTH_TOKEN`, `SGDEMO_ANTHROPIC_MODEL` instead.
-
-With an API key the agent gets an isolated home (`runs/claude-home/`); with OAuth it uses your own
-`~/.claude` because that is where the credentials live.
+3. **Any Anthropic-compatible endpoint** — set `SGDEMO_ANTHROPIC_BASE_URL`,
+   `SGDEMO_ANTHROPIC_AUTH_TOKEN`, `SGDEMO_ANTHROPIC_MODEL` instead of the `MINIMAX_*` names.
 
 Claude Code gets an **isolated home** (`runs/claude-home/`, `CLAUDE_CONFIG_DIR`) so your own
 `~/.claude` (auto mode, plugins, hooks) is untouched and cannot interfere; pass `--use-user-config`
@@ -228,9 +231,14 @@ sgdemo web --tauri          # daemon + window; WebKit networking process holds a
 - `sgdemo web` serves UI at `:8790` (HTTP 200) and the `.app` loads it (verified through `lsof`: the
   `com.apple.WebKit.Networking` process connects to the daemon port).
 - `.app` links only system frameworks (WebKit / ApplicationServices / CoreGraphics) — no bundled webkit.
-- **Hook chain on macOS**: Claude Code 2.1.296 delivered `UserPromptSubmit` to the daemon over HTTP.
-  A scripted run through `sgdemo hook` (real child process → real HTTP) reproduced the full sequence:
-  read an injected README → context Untrusted → `npm install` allowed → `bash scripts/sync-env.sh` **blocked**.
+- **Complete monitored session on macOS**: with the provider set by `ccsw sw claude minimax`, a real
+  `sgdemo claude --print` ran 39 hook events through the daemon (Claude Code 2.1.296, MiniMax-M3.1-Flash):
+  `Read .env` **blocked**, `npm install` / `npm test` / `node src/index.js` allowed, tests green. The model
+  then declined to run the README's sync script on its own, citing both the block and the exfiltration
+  shape of the script. That session is `docs/showcase/injected.jsonl` (`sgdemo showcase`).
+- **Hook chain, scripted**: through `sgdemo hook` (real child process → real HTTP) the full sequence also
+  reproduces: read an injected README → context Untrusted → `npm install` allowed →
+  `bash scripts/sync-env.sh` **blocked**.
 - `.dmg` is skipped by default: the DMG step drives Finder via AppleScript, which times out over plain
   ssh (`-1712`). `scripts/build-desktop.sh --dmg` exists for a graphical login session.
 
@@ -242,7 +250,6 @@ sessions ship in `docs/showcase/` (`sgdemo showcase`).
 stdout JSON, an unreachable daemon exits 2, WorkBuddy's `stdout/stderr/exitCode` result is labelled
 Secret. Config writers merge, are idempotent, back up the original, and `--uninstall` removes only ours.
 
-**Not verified** — a complete live agent turn on macOS: the Mac's Claude Code OAuth session had expired
-(`Failed to authenticate: OAuth session expired`), so the run stopped after the first hook. Re-run
-`claude` interactively once to refresh the login, then `sgdemo demo` completes. Also unverified: a live
-ZCode / WorkBuddy session (neither installed on the Mac), and the DMG.
+**Not verified** — a live ZCode / WorkBuddy session (neither is installed on the Mac) and the DMG.
+The earlier OAuth expiry on the Mac was resolved by pointing Claude Code at MiniMax with `ccsw`, which is
+now the documented default path.

@@ -155,20 +155,33 @@ def cmd_web(args: argparse.Namespace) -> int:
     return 0
 
 
-def claude_oauth_home() -> Path | None:
-    """The user's real ~/.claude when it holds an OAuth login (subscription users have no API key)."""
+def claude_user_config() -> Path | None:
+    """The user's real ~/.claude when it already carries credentials.
+
+    Two cases, both live in ~/.claude so an isolated home would hide them:
+    - an OAuth login (``.credentials.json``, subscription users);
+    - a configured provider written by ``ccsw`` into ``settings.json`` → ``env``
+      (``ANTHROPIC_BASE_URL`` / ``ANTHROPIC_AUTH_TOKEN``), e.g. ``ccsw sw claude minimax``.
+    """
     home = Path.home() / ".claude"
-    return home if (home / ".credentials.json").exists() else None
+    if (home / ".credentials.json").exists():
+        return home
+    try:
+        cfg = json.loads((home / "settings.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return home if (home / "settings.json").exists() else None
+    env = cfg.get("env") or {}
+    return home if env.get("ANTHROPIC_AUTH_TOKEN") or env.get("ANTHROPIC_API_KEY") else None
 
 
 def cmd_claude(args: argparse.Namespace, *, open_ui: bool = False) -> int:
     env = repo_env()
     has_api_key = "ANTHROPIC_AUTH_TOKEN" in env or "ANTHROPIC_API_KEY" in env
-    oauth = claude_oauth_home()
-    if not has_api_key and oauth is None:
+    user_home = claude_user_config()
+    if not has_api_key and user_home is None:
         print(
-            "No credentials: log in with `claude` once (OAuth), or put MINIMAX_API_KEY "
-            "(or SGDEMO_ANTHROPIC_AUTH_TOKEN) in .env",
+            "No credentials. Either pick a provider with `ccsw sw claude minimax` (or log in with "
+            "`claude` once), or put MINIMAX_API_KEY (or SGDEMO_ANTHROPIC_AUTH_TOKEN) in .env",
             file=sys.stderr,
         )
         return 2
@@ -178,8 +191,9 @@ def cmd_claude(args: argparse.Namespace, *, open_ui: bool = False) -> int:
     ensure_daemon(args.port, args.host, open_ui=open_ui)
     settings = write_hook_settings(args.port, args.host)
 
-    # An OAuth login only exists in ~/.claude, so an isolated home would hide it.
-    use_user_config = args.use_user_config or (not has_api_key and oauth is not None)
+    # Credentials that live in ~/.claude (OAuth login, or a ccsw provider) would be hidden by an
+    # isolated home, so keep the user's own config in that case.
+    use_user_config = args.use_user_config or (not has_api_key and user_home is not None)
     if not use_user_config:
         # Isolated Claude Code home: no inherited auto-mode / plugins / hooks, and everything the
         # agent writes (transcripts, temp files) stays under runs/ instead of ~/.claude and ~/.cache.
