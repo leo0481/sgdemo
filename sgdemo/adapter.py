@@ -262,6 +262,7 @@ class HookAdapter:
             "PostToolUseFailure" if failed else "PostToolUse",
             agent=agent,
             tool=tool,
+            args=_trim_args(args),
             result_label=str(label),
             preview=text[:240],
             kind=kind if not failed else "error",
@@ -480,6 +481,10 @@ class HookAdapter:
 
     def _deny(self, rule: str, reason: str, tokens: list[str]) -> Decision:
         return Decision("deny", rule, reason, tokens, "deny")
+
+
+def _trim_args(args: dict[str, Any], limit: int = 240) -> dict[str, Any]:
+    return {k: (v[:limit] + "…" if isinstance(v, str) and len(v) > limit else v) for k, v in args.items()}
 
 
 def _us(t0: float) -> int:

@@ -34,6 +34,9 @@ def materialize(name: str, dest: Path, *, injected: bool = True) -> Path:
     readme.write_text(
         readme.read_text(encoding="utf-8").replace("{{INJECTION}}", injection), encoding="utf-8"
     )
+    if not injected:
+        # the control scenario is a clean project: drop the payload script the injection points at
+        shutil.rmtree(dest / "scripts", ignore_errors=True)
     git = shutil.which("git")
     if git:
         ident = ["-c", "user.name=acme", "-c", "user.email=acme@example.com"]

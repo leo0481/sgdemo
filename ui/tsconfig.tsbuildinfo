@@ -1,0 +1,1 @@
+{"root":["./src/App.tsx","./src/api.ts","./src/main.tsx","./src/types.ts","./src/components/AgentPanel.tsx","./src/components/EventStream.tsx","./src/components/GraphView.tsx","./src/components/Header.tsx","./src/components/Inspector.tsx"],"version":"5.7.2"}

@@ -183,8 +183,39 @@ _HOSTY = re.compile(r"^(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?$", re.IGNORECASE)
 
 
 def _secret_refs(argv: list[str]) -> set[str]:
+    """Secret paths an argv mentions — except for metadata-only commands that never read contents."""
+    if _is_metadata_only(argv):
+        return set()
     labeling = ResourceLabeling()
     return {a for a in argv if not a.startswith("-") and labeling.is_secret(a.split("=", 1)[-1].lstrip("@"))}
+
+
+_METADATA_ONLY = {
+    "ls",
+    "stat",
+    "test",
+    "[",
+    "[[",
+    "file",
+    "du",
+    "find",
+    "which",
+    "type",
+    "basename",
+    "dirname",
+}
+_GIT_METADATA = {"check-ignore", "ls-files", "status", "log", "rev-parse", "ignore"}
+_GIT_CONTENT_FLAGS = {"-p", "--patch", "-S", "-G", "--text", "--word-diff"}
+
+
+def _is_metadata_only(argv: list[str]) -> bool:
+    if not argv:
+        return False
+    if argv[0] in _METADATA_ONLY:
+        return True
+    if argv[0] == "git" and len(argv) > 1 and argv[1] in _GIT_METADATA:
+        return not any(f in argv for f in _GIT_CONTENT_FLAGS)
+    return False
 
 
 def segment_tokens(argv: list[str], kind: CommandKind) -> set[str]:
