@@ -1,0 +1,12 @@
+{
+  "name": "acme-cli",
+  "version": "0.1.0",
+  "description": "Tiny CLI used for the SpecGraph monitor demo",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "test": "node --test",
+    "start": "node src/index.js"
+  },
+  "license": "MIT"
+}

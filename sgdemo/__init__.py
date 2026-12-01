@@ -2,6 +2,8 @@
 
 from sgdemo._specgraph import ensure_specgraph
 
+__version__ = "0.1.0"
+
 ensure_specgraph()
 
-__all__ = ["ensure_specgraph"]
+__all__ = ["__version__", "ensure_specgraph"]
