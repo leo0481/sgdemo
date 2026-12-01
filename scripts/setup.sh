@@ -88,7 +88,7 @@ fi
 
 echo
 cat <<EOF
-ready: sgdemo $(sgdemo --version)
+ready: $(sgdemo --version)
 next:  sgdemo agents && sgdemo install && sgdemo web
 desktop window: scripts/build-desktop.sh   then: sgdemo web --tauri
 EOF

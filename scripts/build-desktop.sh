@@ -9,8 +9,9 @@
 #          complete without it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.cache/rustup}"
-export CARGO_HOME="${CARGO_HOME:-$HOME/.local}"
+# rustup defaults: toolchains in ~/.rustup, cargo in ~/.cargo (what rustup-init installs into)
+export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 export PATH="$HOME/.local/node/bin:$CARGO_HOME/bin:$HOME/.local/bin:$PATH"
 
 BUNDLES="app"
