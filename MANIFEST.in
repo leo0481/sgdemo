@@ -1,2 +1,3 @@
 recursive-include sgdemo/static *
 recursive-include sgdemo/showcase *.jsonl
+recursive-include scenarios *.js *.sh *.md .injection.md .gitignore env.template package.json

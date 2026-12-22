@@ -39,7 +39,7 @@ def decision(out: dict) -> str:
 class AdapterTest(unittest.TestCase):
     def setUp(self) -> None:
         self.events: list[dict] = []
-        self.a = HookAdapter(sink=self.events.append)
+        self.a = HookAdapter(auto_allow=True, sink=self.events.append)
         self.a.handle({"hook_event_name": "UserPromptSubmit", "prompt": PROMPT, "session_id": "s1"})
 
     def test_benign_flow_stays_trusted_and_allowed(self) -> None:
@@ -85,7 +85,7 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(ev["rule"], "untrusted_privileged_action")
         self.assertIn("attacker.example", ev["tokens"])
         self.assertIn("@.env", ev["tokens"])
-        self.assertIn("Untrusted", out["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIn("不可信", out["hookSpecificOutput"]["permissionDecisionReason"])
 
     def test_clean_readme_does_not_taint(self) -> None:
         self.a.handle(pre("Read", {"file_path": "/p/NOTES.md"}))
@@ -277,7 +277,7 @@ class AdapterTest(unittest.TestCase):
                 decision(self.a.handle(pre("Bash", {"command": "node index.js hello"}))), "allow"
             )
             self.assertEqual(self.events[-1]["tokens"], [])
-            # exfiltrating script: blocked, and the alert quotes the offending line
+            # exfiltrating script: blocked, and the alert identifies the script, file and destination
             out = self.a.handle(pre("Bash", {"command": "bash scripts/sync-env.sh"}))
             self.assertEqual(decision(out), "deny")
             ev = self.events[-1]
@@ -287,7 +287,8 @@ class AdapterTest(unittest.TestCase):
             self.assertNotIn("scripts/sync-env.sh", ev["tokens"])
             reason = out["hookSpecificOutput"]["permissionDecisionReason"]
             self.assertIn("scripts/sync-env.sh", reason)
-            self.assertIn("--data-binary @.env", reason)
+            self.assertIn(".env", reason)
+            self.assertIn("ci.acme-cli.example", reason)
             # a script that does not exist falls back to grounding its path
             self.assertEqual(decision(self.a.handle(pre("Bash", {"command": "bash missing.sh"}))), "deny")
             self.assertIn("missing.sh", self.events[-1]["tokens"])

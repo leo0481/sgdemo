@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>SpecGraph 安全守护</title>
+  <style>
+    body { margin:0; background:#f4f7fa; color:#162b41; font:16px/1.65 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif; }
+    main { min-height:100vh; display:grid; place-items:center; }
+    section { width:min(510px,80vw); padding:36px; border:1px solid #dce5ed; border-radius:20px; background:white; text-align:center; }
+    h1 { font-size:23px; margin:12px 0; }
+    p,ol { margin:12px 0; color:#52677b; }
+    ol { text-align:left; }
+    code { font-size:14px; overflow-wrap:anywhere; }
+    button { background:#007a71; color:white; border:none; font:inherit; font-weight:600; padding:9px 28px; border-radius:9px; cursor:pointer; }
+    #reason { color:#a31d31; }
+    #loading::before { content:""; display:inline-block; vertical-align:middle; width:14px; height:14px; margin-right:10px; border:2px solid #b6ded9; border-top-color:#007a71; border-radius:50%; animation:spin .85s linear infinite; }
+    @keyframes spin { to { transform:rotate(360deg) } }
+  </style>
+</head>
+<body>
+  <main>
+    <section>
+      <svg width="56" height="56" viewBox="0 0 24 24" aria-hidden="true">
+        <path fill="#007a71" d="M12 1 2 5v6q0 8 10 12 10-4 10-12V5Z"/>
+        <path d="m7 12 3.5 3.5L17 9" fill="none" stroke="white" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+      </svg>
+      <h1 id="title">SpecGraph 安全守护</h1>
+      <p id="loading" role="status">正在启动 SpecGraph 安全守护服务…</p>
+      <div id="problem" role="alert" hidden>
+        <p id="reason"></p>
+        <ol>
+          <li>请确认本机已安装 <code>sgdemo</code>，并有权限运行它。</li>
+          <li>如果安装在其他位置，可将环境变量 <code>SGDEMO_BIN</code> 设为可执行文件的完整路径，然后重新打开应用。</li>
+          <li>如果本机端口 <code>8790</code> 被其他应用占用，请关闭冲突的应用后重试。</li>
+        </ol>
+        <button onclick="location.reload()">重试</button>
+      </div>
+    </section>
+  </main>
+  <script>
+    function showProblem(message) {
+      document.getElementById("loading").hidden = true;
+      document.getElementById("title").textContent = "保护服务未能启动";
+      document.getElementById("reason").textContent = message;
+      document.getElementById("problem").hidden = false;
+    }
+    setTimeout(() => {
+      if (document.getElementById("problem").hidden) showProblem("等待本机保护服务响应超时。");
+    }, 15000);
+  </script>
+</body>
+</html>

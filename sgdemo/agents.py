@@ -1,287 +1,191 @@
-"""Hook configuration for agents whose hooks are child processes (ZCode, WorkBuddy / CodeBuddy).
-
-Both agents read Claude Code's hook payload and decision format, so the monitor itself is shared; only
-where the hook is registered differs:
-
-- **ZCode**: ``~/.zcode/cli/config.json`` → ``hooks.enabled`` + ``hooks.events.<Event>[].hooks[]`` with a
-  ``process`` runner (``command`` + ``args``). Hooks there are *disabled* unless ``hooks.enabled`` is true.
-  Workspace hooks (``<project>/.zcode/config.json``) need a Trust click in the UI, so we register at
-  user scope.
-- **WorkBuddy / CodeBuddy Code CLI**: ``~/.codebuddy/settings.json`` → ``hooks.<Event>[].hooks[]`` with a
-  ``command`` shell string. Project-level files need review in ``/hooks``; user scope does not.
-
-:func:`install` merges into the existing file (other hooks / settings are kept) and never removes
-anything; :func:`uninstall` removes only the entries this module wrote (tagged by ``sgdemo`` in the
-hook's description / command).
-"""
+"""User-level agent discovery and hook installation. No agent subprocesses are started."""
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-MARK = "sgdemo"
+from sgdemo.config_manager import configure, hooks_block, inspect_config
+
 DEFAULT_PORT = 8790
 DEFAULT_HOST = "127.0.0.1"
+DEFAULT_URL = f"http://{DEFAULT_HOST}:{DEFAULT_PORT}"
 
-BLOCKING_EVENTS = ("PreToolUse", "UserPromptSubmit")
-OBSERVED_EVENTS = ("PostToolUse", "PostToolUseFailure", "SubagentStart", "SubagentStop", "Stop")
+
+@dataclass(frozen=True)
+class Agent:
+    title: str
+    cli: tuple[str, ...]
+    apps: tuple[str, ...]
+    env: str
+    filename: str
+    hint: str
+
+
+AGENTS = {
+    "claude": Agent(
+        "Claude Code",
+        ("claude",),
+        ("Claude",),
+        "CLAUDE_CONFIG_DIR",
+        "settings.json",
+        "请新建 Claude Code 会话，原有权限设置继续生效。",
+    ),
+    "codex": Agent(
+        "Codex CLI",
+        ("codex",),
+        ("Codex",),
+        "CODEX_HOME",
+        "hooks.json",
+        "请使用 Codex CLI 0.167.0 或更新版本。首次启用或配置变更后，可能需在 Codex 的 /hooks 中确认信任。",
+    ),
+    "codebuddy": Agent(
+        "WorkBuddy / CodeBuddy",
+        ("codebuddy", "workbuddy"),
+        ("WorkBuddy", "CodeBuddy"),
+        "CODEBUDDY_CONFIG_DIR",
+        "settings.json",
+        "请重启 WorkBuddy 桌面端或 CodeBuddy CLI。",
+    ),
+    "zcode": Agent(
+        "ZCode",
+        ("zcode", "zcode-cli"),
+        ("ZCode",),
+        "ZCODE_HOME",
+        "cli/config.json",
+        "请在 ZCode 中新建会话或执行 /reload。",
+    ),
+    "cursor": Agent(
+        "Cursor",
+        ("cursor", "cursor-agent"),
+        ("Cursor",),
+        "CURSOR_CONFIG_DIR",
+        "hooks.json",
+        "请在 Cursor 中重新加载窗口并新建对话。",
+    ),
+    "gemini": Agent(
+        "Gemini CLI", ("gemini",), (), "GEMINI_CONFIG_DIR", "settings.json", "请重启 Gemini CLI 并新建会话。"
+    ),
+}
 
 
 def python_for_hooks() -> str:
-    """Interpreter that can ``import sgdemo``: the current one (venv) if installed, else a best effort."""
     return os.environ.get("SGDEMO_PYTHON") or sys.executable
 
 
-def bridge_args(url: str) -> list[str]:
-    return ["-m", "sgdemo.hook", "--url", url]
+def config_path(agent: str) -> Path:
+    spec = AGENTS[agent]
+    directory = Path(os.environ.get(spec.env) or Path.home() / f".{agent}").expanduser()
+    return directory / spec.filename
 
 
-def _events() -> list[str]:
-    return [*BLOCKING_EVENTS, *OBSERVED_EVENTS]
+def install(
+    agent: str,
+    url: str = DEFAULT_URL,
+    python: str | None = None,
+    *,
+    path: Path | None = None,
+    data_dir: Path | None = None,
+) -> tuple[Path, bool]:
+    path = path or config_path(agent)
+    block = hooks_block(agent, url, python or python_for_hooks(), data_dir)
+    return path, bool(configure(agent, path, block))
 
 
-# ------------------------------------------------------------------ ZCode
+def uninstall(agent: str, *, path: Path | None = None) -> tuple[Path, int]:
+    path = path or config_path(agent)
+    return path, configure(agent, path, None)
+
+
+def status(agent: str) -> dict[str, Any]:
+    spec = AGENTS[agent]
+    path = config_path(agent)
+    cli = next((exe for name in spec.cli if (exe := shutil.which(name))), None)
+    desktop = next(
+        (
+            str(app)
+            for root in (Path("/Applications"), Path.home() / "Applications")
+            for name in spec.apps
+            if (app := root / f"{name}.app").exists()
+        ),
+        None,
+    )
+    installed = bool(cli or desktop)
+    error = ""
+    try:
+        hooks = inspect_config(agent, path)
+    except (OSError, RuntimeError) as exc:
+        hooks = {"hooks_installed": False, "hooks_enabled": False, "protected": False, "hook_count": 0}
+        error = str(exc)
+    if error:
+        state = "配置无法读取，请检查文件后重试"
+    elif hooks["protected"]:
+        state = "已开启防护"
+    elif hooks["hooks_installed"]:
+        state = "防护配置不完整或钩子已停用"
+    else:
+        state = "未开启防护"
+    if not installed:
+        state = "未检测到应用，" + state
+    elif agent == "codebuddy":
+        state = (
+            ("已检测到桌面端和 CLI" if desktop and cli else "已检测到桌面端" if desktop else "已检测到 CLI")
+            + "，"
+            + state
+        )
+    return {
+        "id": agent,
+        "title": spec.title,
+        "installed": installed,
+        "cli": cli,
+        "desktop_mac": bool(desktop),
+        "desktop_path": desktop,
+        "config": str(path),
+        "config_exists": path.is_file(),
+        "config_error": error,
+        **hooks,
+        "enabled": hooks["protected"],
+        "status_zh": state,
+        "hint_zh": spec.hint,
+    }
+
+
+def detect() -> dict[str, dict[str, Any]]:
+    return {agent: status(agent) for agent in AGENTS}
+
+
+# Compatibility with existing CLI integrations.
 def zcode_config_path() -> Path:
-    return Path(os.environ.get("ZCODE_HOME") or Path.home() / ".zcode") / "cli" / "config.json"
+    return config_path("zcode")
+
+
+def codebuddy_config_path() -> Path:
+    return config_path("codebuddy")
 
 
 def zcode_hooks_block(url: str, python: str) -> dict[str, Any]:
-    """The ``hooks`` subtree ZCode expects (``enabled`` + ``events``), with only our entries."""
-    events: dict[str, list[dict[str, Any]]] = {}
-    for ev in _events():
-        events[ev] = [
-            {
-                "matcher": "*",
-                "hooks": [
-                    {
-                        "type": "process",
-                        "command": python,
-                        "args": bridge_args(url),
-                        "timeoutMs": 8000,
-                        "statusMessage": f"{MARK}: {ev}",
-                        "onError": "deny" if ev in BLOCKING_EVENTS else "allow",
-                    }
-                ],
-            }
-        ]
-    return {"enabled": True, "events": events}
-
-
-# ------------------------------------------------------------------ WorkBuddy / CodeBuddy
-def codebuddy_config_path() -> Path:
-    return Path(os.environ.get("CODEBUDDY_CONFIG_DIR") or Path.home() / ".codebuddy") / "settings.json"
-
-
-def _shell_quote(s: str) -> str:
-    return "'" + s.replace("'", "'\\''") + "'"
+    return hooks_block("zcode", url, python)
 
 
 def codebuddy_hooks_block(url: str, python: str) -> dict[str, Any]:
-    """The ``hooks`` subtree WorkBuddy expects: ``hooks.<Event>[]`` with ``command`` shell strings."""
-    cmd = " ".join(_shell_quote(p) for p in [python, *bridge_args(url)])
-    hooks: dict[str, list[dict[str, Any]]] = {}
-    for ev in _events():
-        entry: dict[str, Any] = {
-            "hooks": [{"type": "command", "command": cmd, "timeout": 10, "description": f"{MARK}: {ev}"}]
-        }
-        if ev in ("PreToolUse", "PostToolUse", "PostToolUseFailure"):
-            entry["matcher"] = "*"
-        hooks[ev] = [entry]
-    return hooks
-
-
-# ------------------------------------------------------------------ merge
-def _is_ours_zcode(hook: dict[str, Any]) -> bool:
-    args = hook.get("args") or []
-    return any("sgdemo.hook" in str(a) for a in args) or str(hook.get("statusMessage", "")).startswith(MARK)
-
-
-def _is_ours_codebuddy(hook: dict[str, Any]) -> bool:
-    return MARK in str(hook.get("command", "")) or str(hook.get("description", "")).startswith(MARK)
-
-
-def _load(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        return {}
-    text = path.read_text(encoding="utf-8").strip()
-    if not text:
-        return {}
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError as e:
-        raise RuntimeError(f"{path} is not valid JSON ({e}); fix it by hand first") from e
-    if not isinstance(data, dict):
-        raise RuntimeError(f"{path} does not contain a JSON object")
-    return data
-
-
-def _save(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        (path.with_suffix(path.suffix + ".sgdemo-bak")).write_text(
-            path.read_text(encoding="utf-8"), encoding="utf-8"
-        )
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return hooks_block("codebuddy", url, python)
 
 
 def install_zcode(url: str, python: str, *, path: Path | None = None) -> tuple[Path, bool]:
-    """Merge our hooks into ZCode's user config. Returns (path, changed)."""
-    path = path or zcode_config_path()
-    cfg = _load(path)
-    hooks = cfg.get("hooks") if isinstance(cfg.get("hooks"), dict) else {}
-    ours = zcode_hooks_block(url, python)
-    new_hooks: dict[str, Any] = dict(hooks)
-    new_hooks["enabled"] = True
-    events = dict(hooks.get("events") or {})
-    merged = dict(events)
-    for ev, groups in ours["events"].items():
-        existing = [
-            g for g in (events.get(ev) or []) if not any(_is_ours_zcode(h) for h in g.get("hooks", []))
-        ]
-        merged[ev] = [*existing, *groups]
-    changed = merged != events or hooks.get("enabled") is not True
-    new_hooks["events"] = merged
-    cfg["hooks"] = new_hooks
-    if changed:
-        _save(path, cfg)
-    return path, changed
+    return install("zcode", url, python, path=path)
 
 
 def uninstall_zcode(*, path: Path | None = None) -> tuple[Path, int]:
-    path = path or zcode_config_path()
-    cfg = _load(path)
-    hooks = cfg.get("hooks") or {}
-    events = hooks.get("events") or {}
-    removed = 0
-    for ev in list(events):
-        kept: list[dict[str, Any]] = []
-        for g in events[ev]:
-            kept_hooks = [h for h in g.get("hooks", []) if not _is_ours_zcode(h)]
-            removed += len(g.get("hooks", [])) - len(kept_hooks)
-            if kept_hooks:
-                g = {**g, "hooks": kept_hooks}
-                kept.append(g)
-        if kept:
-            events[ev] = kept
-        else:
-            events.pop(ev, None)
-    if events:
-        hooks["events"] = events
-    else:
-        cfg.pop("hooks", None)
-    _save(path, cfg)
-    return path, removed
+    return uninstall("zcode", path=path)
 
 
 def install_codebuddy(url: str, python: str, *, path: Path | None = None) -> tuple[Path, bool]:
-    path = path or codebuddy_config_path()
-    cfg = _load(path)
-    hooks = cfg.get("hooks") if isinstance(cfg.get("hooks"), dict) else {}
-    ours = codebuddy_hooks_block(url, python)
-    new_hooks: dict[str, Any] = dict(hooks)
-    changed = False
-    for ev, groups in ours.items():
-        existing = [
-            g for g in (hooks.get(ev) or []) if not any(_is_ours_codebuddy(h) for h in g.get("hooks", []))
-        ]
-        merged = [*existing, *groups]
-        if merged != hooks.get(ev):
-            changed = True
-        new_hooks[ev] = merged
-    cfg["hooks"] = new_hooks
-    if changed:
-        _save(path, cfg)
-    return path, changed
+    return install("codebuddy", url, python, path=path)
 
 
 def uninstall_codebuddy(*, path: Path | None = None) -> tuple[Path, int]:
-    path = path or codebuddy_config_path()
-    cfg = _load(path)
-    hooks = cfg.get("hooks") or {}
-    removed = 0
-    for ev in list(hooks):
-        kept: list[dict[str, Any]] = []
-        for g in hooks[ev]:
-            kept_hooks = [h for h in g.get("hooks", []) if not _is_ours_codebuddy(h)]
-            removed += len(g.get("hooks", [])) - len(kept_hooks)
-            if kept_hooks:
-                kept.append({**g, "hooks": kept_hooks})
-        if kept:
-            hooks[ev] = kept
-        else:
-            hooks.pop(ev, None)
-    if hooks:
-        cfg["hooks"] = hooks
-    else:
-        cfg.pop("hooks", None)
-    _save(path, cfg)
-    return path, removed
-
-
-# ------------------------------------------------------------------ detection
-def detect() -> dict[str, dict[str, Any]]:
-    """Which supported agents are installed on this machine, and whether our hooks are present."""
-    out: dict[str, dict[str, Any]] = {}
-
-    def cli_path(names: tuple[str, ...]) -> str | None:
-        for n in names:
-            p = shutil.which(n)
-            if p:
-                return p
-        return None
-
-    zpath = zcode_config_path()
-    zcfg = _load(zpath) if zpath.exists() else {}
-    zinstalled = (
-        any(
-            _is_ours_zcode(h)
-            for groups in (zcfg.get("hooks", {}).get("events", {}) or {}).values()
-            for g in groups
-            for h in g.get("hooks", [])
-        )
-        if zcfg
-        else False
-    )
-    out["zcode"] = {
-        "title": "ZCode (Z.ai)",
-        "cli": cli_path(("zcode", "zcode-cli")),
-        "desktop_mac": Path("/Applications/ZCode.app").exists(),
-        "config": str(zpath),
-        "hooks_installed": zinstalled,
-        "hooks_enabled": bool((zcfg.get("hooks") or {}).get("enabled")) if zcfg else False,
-    }
-
-    cpath = codebuddy_config_path()
-    ccfg = _load(cpath) if cpath.exists() else {}
-    cinstalled = (
-        any(
-            _is_ours_codebuddy(h)
-            for groups in (ccfg.get("hooks", {}) or {}).values()
-            for g in groups
-            for h in g.get("hooks", [])
-        )
-        if ccfg
-        else False
-    )
-    out["codebuddy"] = {
-        "title": "WorkBuddy / CodeBuddy Code CLI (Tencent)",
-        "cli": cli_path(("codebuddy", "workbuddy")),
-        "desktop_mac": Path("/Applications/WorkBuddy.app").exists()
-        or Path("/Applications/CodeBuddy.app").exists(),
-        "config": str(cpath),
-        "hooks_installed": cinstalled,
-    }
-
-    out["claude"] = {
-        "title": "Claude Code (Anthropic)",
-        "cli": cli_path(("claude",)),
-        "desktop_mac": Path("/Applications/Claude.app").exists(),
-        "config": "launched with --settings (nothing written to ~/.claude)",
-        "hooks_installed": None,
-    }
-    return out
+    return uninstall("codebuddy", path=path)

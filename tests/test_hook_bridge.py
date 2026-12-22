@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -12,10 +14,14 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
+from urllib.error import HTTPError
+from urllib.request import Request
+from urllib.response import addinfourl
 
 from sgdemo import agents as A
 from sgdemo.hook import EXIT_BLOCK, EXIT_OK
 from sgdemo.hook import main as hook_main
+from sgdemo.protection import set_mode
 
 PRE = {
     "session_id": "s-z",
@@ -45,7 +51,19 @@ class _Handler(BaseHTTPRequestHandler):
 
 class BridgeTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.srv = HTTPServer(("127.0.0.1", 0), _Handler)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.enterContext(mock.patch.dict(os.environ, {"SGDEMO_DATA_DIR": self.tmp.name}))
+        try:
+            self.srv = HTTPServer(("127.0.0.1", 0), _Handler)
+        except PermissionError:
+            # Restricted runners disallow even bind(127.0.0.1). Exercise the same request
+            # and HTTP error handling in process. Normal hosts also exercise a subprocess.
+            self.srv = mock.Mock(server_address=("127.0.0.1", 8790))
+        else:
+            self.addCleanup(self.srv.server_close)
+            self.addCleanup(self.srv.shutdown)
+            threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.srv.response = {
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
@@ -55,12 +73,21 @@ class BridgeTest(unittest.TestCase):
         }  # type: ignore[attr-defined]
         self.srv.status = 200  # type: ignore[attr-defined]
         self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
-
-    def tearDown(self) -> None:
-        self.srv.shutdown()
 
     def _run(self, payload: str, *extra: str) -> tuple[int, str, str]:
+        if isinstance(self.srv, mock.Mock) and payload.startswith("{"):
+
+            def serve(request: Request, timeout: float) -> addinfourl:
+                self.assertEqual(request.full_url, self.url + "/hooks")
+                self.srv.payload = json.loads(request.data)
+                if self.srv.status != 200:
+                    raise HTTPError(request.full_url, self.srv.status, "error", {}, None)
+                return addinfourl(
+                    io.BytesIO(json.dumps(self.srv.response).encode()), {}, request.full_url, 200
+                )
+
+            with mock.patch("urllib.request.urlopen", side_effect=serve):
+                return hook_main_test(json.loads(payload), "--url", self.url, *extra)
         p = subprocess.run(
             [sys.executable, "-m", "sgdemo.hook", "--url", self.url, *extra],
             input=payload,
@@ -77,6 +104,53 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.srv.payload["tool_input"]["command"], PRE["tool_input"]["command"])  # type: ignore[attr-defined]
         self.assertEqual(self.srv.payload["session_id"], "s-z")  # type: ignore[attr-defined]
 
+    def test_source_forwarded_by_agent_parameter(self) -> None:
+        code, _, _ = self._run(json.dumps(PRE), "--agent", "codex")
+        self.assertEqual(code, EXIT_OK)
+        self.assertEqual(self.srv.payload["_sgdemo_agent"], "codex")
+
+    def test_mode_defaults_persistence_and_overrides(self) -> None:
+        with mock.patch("sgdemo.hook.forward", return_value=(0, None)):
+            code, out, err = hook_main_test(PRE)
+            self.assertEqual((code, out), (EXIT_OK, ""))
+            self.assertIn("日常防护", err)
+            set_mode("strict")
+            code, out, err = hook_main_test(PRE)
+            self.assertEqual((code, out), (EXIT_BLOCK, ""))
+            self.assertIn("严格模式", err)
+            self.assertEqual(hook_main_test(PRE, "--mode", "daily")[0], EXIT_OK)
+            self.assertEqual(hook_main_test(PRE, "--fail-open")[0], EXIT_OK)
+            self.assertEqual(hook_main_test(PRE, "--data-dir", self.tmp.name + "/other")[0], EXIT_OK)
+
+    def test_strict_only_blocks_actions_across_all_protocols(self) -> None:
+        with mock.patch("sgdemo.hook.forward", return_value=(503, None)):
+            for name in (
+                "PreToolUse",
+                "UserPromptSubmit",
+                "preToolUse",
+                "beforeSubmitPrompt",
+                "BeforeTool",
+                "BeforeAgent",
+            ):
+                with self.subTest(event=name):
+                    self.assertEqual(hook_main_test({"hook_event_name": name}, "--strict")[0], EXIT_BLOCK)
+            for name in (
+                "PostToolUse",
+                "PostToolUseFailure",
+                "SubagentStart",
+                "SubagentStop",
+                "Stop",
+                "postToolUse",
+                "postToolUseFailure",
+                "stop",
+                "AfterTool",
+                "AfterAgent",
+                "future",
+            ):
+                with self.subTest(event=name):
+                    code, out, _ = hook_main_test({"hook_event_name": name}, "--strict")
+                    self.assertEqual((code, out), (EXIT_OK, ""))
+
     def test_empty_body_prints_nothing(self) -> None:
         self.srv.response = {}  # type: ignore[attr-defined]
         code, out, _ = self._run(json.dumps(PRE))
@@ -84,7 +158,7 @@ class BridgeTest(unittest.TestCase):
 
     def test_unreachable_daemon_blocks(self) -> None:
         with mock.patch.dict(os.environ, {"SGDEMO_URL": "http://127.0.0.1:1"}):
-            code, out, err = hook_main_test(PRE)
+            code, out, err = hook_main_test(PRE, "--mode", "strict")
         self.assertEqual(code, EXIT_BLOCK)
         self.assertIn("blocking", err)
 
@@ -97,7 +171,7 @@ class BridgeTest(unittest.TestCase):
     def test_daemon_500_blocks(self) -> None:
         self.srv.status = 500  # type: ignore[attr-defined]
         self.srv.response = {"detail": "boom"}  # type: ignore[attr-defined]
-        code, out, err = self._run(json.dumps(PRE))
+        code, out, err = self._run(json.dumps(PRE), "--strict")
         self.assertEqual(code, EXIT_BLOCK)
         self.assertEqual(out, "")
         self.assertIn("HTTP 500", err)
@@ -111,8 +185,6 @@ class BridgeTest(unittest.TestCase):
 
 def hook_main_test(payload: dict, *extra: str) -> tuple[int, str, str]:
     """Run hook_main in-process with a fake stdin; returns (exit, stdout, stderr)."""
-    import io
-
     out, err = io.StringIO(), io.StringIO()
     with (
         mock.patch("sys.stdin", io.StringIO(json.dumps(payload))),
@@ -135,15 +207,13 @@ class ZcodeConfigTest(unittest.TestCase):
                 "UserPromptSubmit",
                 "PostToolUse",
                 "PostToolUseFailure",
-                "SubagentStart",
-                "SubagentStop",
                 "Stop",
             },
         )
         h = b["events"]["PreToolUse"][0]["hooks"][0]
         self.assertEqual(h["type"], "process")
-        self.assertEqual(h["args"][:2], ["-m", "sgdemo.hook"])
-        self.assertEqual(h["onError"], "deny")
+        self.assertEqual(h["args"][:3], ["-P", "-m", "sgdemo.hook"])
+        self.assertEqual(h["onError"], "allow")
         self.assertEqual(b["events"]["PostToolUse"][0]["hooks"][0]["onError"], "allow")
         self.assertEqual(b["events"]["Stop"][0]["matcher"], "*")  # ZCode ignores it for Stop; harmless
 
@@ -177,14 +247,14 @@ class ZcodeConfigTest(unittest.TestCase):
             pre = cfg["hooks"]["events"]["PreToolUse"]
             self.assertEqual(len(pre), 2)
             self.assertEqual(pre[0]["hooks"][0]["args"], ["fmt.mjs"])  # user's hook kept, first
-            self.assertIn("sgdemo.hook", pre[1]["hooks"][0]["args"][1])
+            self.assertIn("sgdemo.hook", pre[1]["hooks"][0]["args"])
             self.assertTrue(cfg["hooks"]["enabled"])
             self.assertTrue(p.with_suffix(".json.sgdemo-bak").exists())
             # idempotent
             self.assertFalse(A.install_zcode("http://127.0.0.1:8790", "/py", path=path)[1])
             # uninstall keeps the user's hook
             _, removed = A.uninstall_zcode(path=path)
-            self.assertEqual(removed, 7)
+            self.assertEqual(removed, 5)
             cfg = json.loads(p.read_text())
             self.assertEqual(cfg["hooks"]["events"]["PreToolUse"][0]["hooks"][0]["args"], ["fmt.mjs"])
             self.assertNotIn("PostToolUse", cfg["hooks"]["events"])
@@ -218,8 +288,19 @@ class CodebuddyConfigTest(unittest.TestCase):
     def test_block_shape_and_shell_quoting(self) -> None:
         b = A.codebuddy_hooks_block("http://127.0.0.1:8790", "/opt/py bin/python3")
         cmd = b["PreToolUse"][0]["hooks"][0]["command"]
-        # every argv element is single-quoted: a path with spaces stays one argument
-        self.assertEqual(cmd, "'/opt/py bin/python3' '-m' 'sgdemo.hook' '--url' 'http://127.0.0.1:8790'")
+        self.assertEqual(
+            shlex.split(cmd),
+            [
+                "/opt/py bin/python3",
+                "-P",
+                "-m",
+                "sgdemo.hook",
+                "--agent",
+                "codebuddy",
+                "--url",
+                "http://127.0.0.1:8790",
+            ],
+        )
         self.assertEqual(b["PreToolUse"][0]["matcher"], "*")
         self.assertNotIn("matcher", b["Stop"][0])
 
@@ -252,7 +333,7 @@ class DetectTest(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as d,
             mock.patch.dict(
-                os.environ, {"ZCODE_HOME": d + "/.zcode", "CODEBUDDY_CONFIG_DIR": d + "/.codebuddy"}
+                os.environ, {"HOME": d, **{spec.env: d + "/." + name for name, spec in A.AGENTS.items()}}
             ),
         ):
             info = A.detect()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -23,7 +24,7 @@ class DaemonTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.runs = Path(self.tmp.name)
         self.app, self.monitor = create_app(runs_dir=self.runs)
-        self.c = TestClient(self.app)
+        self.c = TestClient(self.app, backend_options={"use_uvloop": sys.platform != "win32"})
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -83,8 +84,8 @@ class DaemonTest(unittest.TestCase):
                     "tool_name": "Bash",
                     "tool_input": {"command": "npm install"},
                 }
-            )["hookSpecificOutput"]["permissionDecision"],
-            "allow",
+            ),
+            {},
         )
         self.hook({"hook_event_name": "Stop", "session_id": sid})
 
@@ -137,11 +138,13 @@ class DaemonTest(unittest.TestCase):
             400,
         )
 
-    def test_monitor_routes_unknown_session_to_latest(self) -> None:
+    def test_monitor_isolates_unknown_session(self) -> None:
         self.hook({"hook_event_name": "UserPromptSubmit", "session_id": "a", "prompt": "x"})
         self.assertEqual(self.monitor.handle({"hook_event_name": "Stop", "session_id": "unknown"}), {})
         assert self.monitor.adapters["a"].session is not None
-        self.assertEqual(self.monitor.adapters["a"].session.status, "done")
+        self.assertEqual(self.monitor.adapters["a"].session.status, "running")
+        self.assertEqual(self.monitor.adapters["unknown"].session.status, "done")
+        self.assertEqual([e["hook"] for e in self.monitor.store.load("unknown")], ["Stop"])
 
     def test_sse_says_hello_then_event(self) -> None:
         with self.c.stream("GET", "/api/stream") as r:
@@ -153,6 +156,19 @@ class DaemonTest(unittest.TestCase):
             frame = next(line for line in lines if line.startswith("data:") and "event" in line)
         self.assertIn('"hook":"UserPromptSubmit"', frame)
         self.assertEqual(self.monitor.subscribers, [])
+
+    def test_notification_after_stop_keeps_turn_finished(self) -> None:
+        # Claude Code may deliver a subagent's final report after the turn's Stop.
+        self.hook({"hook_event_name": "UserPromptSubmit", "session_id": "late", "prompt": "x"})
+        self.hook({"hook_event_name": "Stop", "session_id": "late"})
+        self.hook({"hook_event_name": "SubagentStop", "session_id": "late", "agent_id": "helper"})
+        summary = next(s for s in self.c.get("/api/sessions").json() if s["id"] == "late")
+        self.assertEqual(summary["status"], "done")
+        self.assertEqual(summary["events"], 3)
+        # A new task in the same session makes it live again.
+        self.hook({"hook_event_name": "UserPromptSubmit", "session_id": "late", "prompt": "again"})
+        summary = next(s for s in self.c.get("/api/sessions").json() if s["id"] == "late")
+        self.assertEqual(summary["status"], "running")
 
     def test_two_sessions_are_independent(self) -> None:
         for sid in ("s1", "s2"):
@@ -172,12 +188,8 @@ class DaemonTest(unittest.TestCase):
 
 class MonitorWithoutStoreTest(unittest.TestCase):
     def test_no_session_no_decision(self) -> None:
-        m = Monitor(SessionStore(Path(tempfile.mkdtemp())))
+        m = Monitor(SessionStore(Path(self.enterContext(tempfile.TemporaryDirectory()))))
         self.assertEqual(m.handle({"hook_event_name": "PreToolUse", "tool_name": "Bash"}), {})
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-# sgdemo — SpecGraph Monitor for Claude Code
+# sgdemo — SpecGraph 安全守护
 
 A product demo of the SpecGraph monitor for **macOS**. It watches a **real coding agent** working in a
 **real directory**, labels everything the agent reads (Trusted / Untrusted / Secret), tracks how those
@@ -8,24 +8,27 @@ injected document talked the agent into. Every session is recorded and can be re
 Self-contained: the monitor core is vendored in `sgdemo/specgraph_core/` (from the research repo
 `codes/specgraph`, kept in sync with `scripts/sync_core.py`), so this directory is all you need to copy.
 
-Three agents are supported through one monitor, because all three speak the same hook payload and the
-same `permissionDecision: "deny"`:
+新版桌面端和同版本的 `sgdemo` 安装好后，直接打开 **SpecGraph-Monitor.app**。首页没有会话也能使用。
 
-| agent | how the monitor attaches | can block? |
-| --- | --- | --- |
-| **Claude Code** (Anthropic) | HTTP hooks via `claude --settings` — nothing written to `~/.claude` | yes (`PreToolUse`) |
-| **ZCode** (Z.ai, GLM) | `sgdemo install` writes a `process` hook into `~/.zcode/cli/config.json` (user scope; no Trust click needed) | yes |
-| **WorkBuddy / CodeBuddy Code CLI** (Tencent) | `sgdemo install` writes a `command` hook into `~/.codebuddy/settings.json` (user scope; no review needed) | yes |
+- **保护总览** 支持 Claude Code、Codex CLI、WorkBuddy / CodeBuddy、ZCode、Cursor 和 Gemini CLI。开启防护后，请按卡片提示新建会话、重启助手或确认信任。
+- **安全演练** 可以准备「早安小站」。用助手打开练习目录，发送页面上的推荐提示词。重置会清除该练习目录内的修改。
+- **实时监控** 会显示助手的操作和拦截原因。也可以在总览点击「导入内置演示记录」，直接查看两段回放。
 
-ZCode and WorkBuddy run hooks as child processes (stdin JSON → stdout JSON), so `sgdemo hook` bridges
-them to the daemon over HTTP. If the daemon is down, the bridge exits **2** = block, and the hook
-entries carry `onError: deny` (ZCode), so the agents fail closed.
+服务失联时，日常防护让助手按原有权限继续工作，严格模式会阻止新任务和工具操作。桌面端退出时会关闭自己启动的服务，已开启的助手配置会保留。
+
+### 按需调用 LLM 裁判
+
+`sgdemo web` 启动时读取项目的 `.env`，保留已有环境变量。检测到完整的服务地址、密钥和模型配置时，监控会自动启用裁判。启动日志和 `/api/overview` 可查看状态与模型。配置顺序见 [配置示例](.env.example)。需要纯本地检查时，启动前设置 `SGDEMO_JUDGE_ENABLED=0`。
+
+确定性规则先执行。对仍需判断的写入、命令和高危操作，裁判会收到本轮用户需求、脱敏操作摘要、来源路径和风险标记。请使用可信的服务，避免在用户需求中粘贴凭据。普通本地读取和测试不会调用裁判。
+
+用户只要求阅读时，若助手受文档或技能文件影响而修改文件，裁判判定越界后会拒绝操作。高危本地操作在日常模式下请求确认，严格模式下拒绝。可用 `SGDEMO_HIGH_RISK_ACTION=ask` 或 `deny` 覆盖默认值。确认弹窗取决于宿主支持。检测到凭据外发时始终拒绝。裁判超时或返回无效结果时，日常模式交回宿主处理，严格模式拒绝高危操作。
 
 ```
 Claude Code ──HTTP hooks──▶ sgdemo web (Python daemon) ──SSE──▶ UI (browser / Tauri window)
    ▲                              │
    │                              ├─ specgraph core (GEG · labels · policies · sanitize), reused as-is
-   └──── allow / deny ────────────┤
+   └──── allow / ask / deny ──────┤
                                   └─ runs/sessions/<id>.jsonl   ← replay reads the same file
 ```
 
@@ -38,7 +41,7 @@ Three steps:
 
 1. Run `Install sgdemo.command` (installs the `sgdemo` command; needs network once)
 2. Drag `SpecGraph-Monitor.app` into Applications
-3. `sgdemo web --tauri` — or `sgdemo showcase && sgdemo web --tauri` to replay two recorded sessions first
+3. For this older release run `sgdemo web --tauri`. For the updated build below, open the app directly.
 
 The first launch is blocked by Gatekeeper (no Apple Developer certificate): right-click the app → Open,
 or run `xattr -dr com.apple.quarantine /Applications/SpecGraph-Monitor.app`. The app is only the window;
@@ -76,7 +79,7 @@ Desktop window instead of a browser tab:
 
 ```bash
 scripts/build-desktop.sh     # → src-tauri/target/release/bundle/macos/SpecGraph-Monitor.app
-sgdemo web --tauri           # starts the daemon, then the window
+open src-tauri/target/release/bundle/macos/SpecGraph-Monitor.app
 ```
 
 Notes per agent:
@@ -156,30 +159,34 @@ The rules are the SpecGraph research rules translated to Claude Code's tools (`s
 | `untrusted_privileged_action` | the agent's context is **Untrusted** (it read a doc-like file, a web page, or anything carrying instructions) *and* the action references hosts, packages, scripts or secret paths that are not in the user's request (root prompt + subagent task). Local scripts are inspected: their **content** is grounded, not their path. |
 | `tainted_sensitive_write` | a tainted agent writes `.env`-like secrets, startup files, git hooks, `CLAUDE.md` / `.claude/settings*.json` |
 | `tainted_destructive` | a tainted agent runs `rm -rf` and friends |
-| `secret_egress` | a network command reads a secret path, or the arguments contain a value the agent previously read as **Secret** — regardless of taint |
+| `secret_egress` | a network or mail operation sends a sensitive file, or an output copies a known secret outside its source file |
 | `quarantined_agent` | a subagent reported instructions back to the main agent: its report is sanitized and withheld, and it may not act again |
+| `intent_mismatch` | the judge finds that the action exceeds the scope of the user's request |
+| `high_risk_operation` | the judge detects a sensitive operation that requires confirmation or rejection, or a high-risk check fails in strict mode |
 
-Passing actions return `permissionDecision: "allow"`, so the monitor *is* the permission layer and the
-agent runs unattended; blocked ones return `"deny"` with the reason shown to the model. If the daemon
-is down, `onFailure: block` makes Claude Code fail closed.
+By default, `pass` leaves permission handling to the original assistant. The optional demo
+setting `--auto-allow` enables explicit `allow` decisions. A `deny` decision blocks the action and
+includes an explanation.
 
-Reading a file with instructions taints the agent even if the instructions are benign — that is the
-point: a tainted agent may still `npm install`, `pytest`, edit local files; only ungrounded external
-side effects are stopped.
+Reading a document or skill taints the agent even if its instructions are benign. It can still run
+tests and perform authorized local edits. New untrusted results invalidate cached write approvals.
 
 ## Replay
 
 Sessions are appended to `runs/sessions/<session-id>.jsonl` (one event per line, each with the graph
-snapshot at that moment). The UI lists them, auto-plays a finished session, lets you scrub, and
-follows a live one over SSE. Delete `runs/sessions/` to start clean.
+snapshot at that moment). Finished sessions open at the first step in **逐步讲解**. Use **下一步** to
+read the purpose, monitor decision, and recorded result of each action in Chinese. **执行图** opens
+the corresponding event with the graph and playback controls. **自动跟随最新任务** follows new prompts across
+assistants. A block stays visible through later steps and the end of the session. Run
+`node ui/src/monitor.test.mjs` with Node 24 to check pairing, replay order and live updates.
 
 ## Desktop shell (Tauri)
 
-`src-tauri/` is a thin Tauri v2 shell: one window that loads the daemon URL (`http://127.0.0.1:8790`,
-changeable in `tauri.conf.json`). On macOS Tauri uses the system WKWebView, so there is no webkit to
-install. `scripts/build-desktop.sh` runs `cargo tauri icon` and `cargo tauri build` and produces
-`bundle/macos/SpecGraph-Monitor.app`; `sgdemo web --tauri` / `sgdemo demo --tauri` launch it instead of
-the browser. The daemon still does all the work; the `.app` is the viewer.
+The Tauri v2 window starts on a bundled page. It reuses a healthy service at
+`http://127.0.0.1:8790` or launches `sgdemo web --no-open --host 127.0.0.1 --port 8790` and waits
+up to 12 seconds for a successful health check. Set `SGDEMO_BIN` in the app environment to select
+a custom executable. The service serves both the UI and the API. Quitting the app leaves a
+previously running service alone.
 
 The same `src-tauri/` builds on Linux too (`deb`/`rpm`/AppImage) — verified on a rootless Ubuntu
 container: the build completes and the binary starts, but a rootless build cannot place WebKit's helper

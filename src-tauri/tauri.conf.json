@@ -4,22 +4,21 @@
   "version": "0.1.0",
   "identifier": "dev.specgraph.sgdemo",
   "build": {
-    "frontendDist": "../ui/dist",
-    "beforeBuildCommand": "pnpm --dir ui build"
+    "frontendDist": "boot"
   },
   "app": {
     "windows": [
       {
         "label": "main",
-        "title": "SpecGraph Monitor",
-        "url": "http://127.0.0.1:8790",
-        "width": 1680,
-        "height": 1050,
-        "minWidth": 1100,
-        "minHeight": 700,
+        "title": "SpecGraph 安全守护",
+        "url": "index.html",
+        "width": 1280,
+        "height": 820,
+        "minWidth": 720,
+        "minHeight": 560,
         "center": true,
         "resizable": true,
-        "backgroundColor": "#0a0e16"
+        "backgroundColor": "#f4f7fa"
       }
     ],
     "security": {
@@ -30,7 +29,7 @@
     "active": true,
     "targets": "all",
     "category": "DeveloperTool",
-    "shortDescription": "Live monitor for Claude Code agents",
+    "shortDescription": "SpecGraph 多助手安全守护",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

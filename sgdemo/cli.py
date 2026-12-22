@@ -21,19 +21,20 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
 import webbrowser
+from collections.abc import Callable
 from pathlib import Path
 
 from dotenv import load_dotenv
 
-from sgdemo import __version__
-from sgdemo.hooks import settings_json
-from sgdemo.scenario import DEFAULT_PROMPT
+from sgdemo import __version__, agents
+from sgdemo.hooks import settings
+from sgdemo.protection import data_dir, runs_dir, write_json
+from sgdemo.scenario import DEFAULT_PROMPT, KINDS, ZH_PROMPT, scenario_root
 
 log = logging.getLogger("sgdemo")
 
@@ -41,39 +42,10 @@ ROOT = Path(__file__).resolve().parents[1]
 PKG = Path(__file__).resolve().parent
 
 
-def data_dir() -> Path:
-    """Where sessions/scratch go.
-
-    Editable checkout (this directory has pyproject.toml) → ``<repo>/runs`` as before.
-    Installed as a wheel/tool → the per-user data directory, never site-packages.
-    """
-    if (ROOT / "pyproject.toml").exists():
-        return ROOT / "runs"
-    if sys.platform == "darwin":
-        base = Path.home() / "Library" / "Application Support"
-    elif os.name == "nt":
-        base = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
-    else:
-        base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
-    return base / "sgdemo"
-
-
-def runs_dir() -> Path:
-    override = os.environ.get("SGDEMO_RUNS")
-    return Path(override).expanduser() if override else data_dir() / "runs"
-
-
 def ui_dist_dir() -> Path | None:
     """Built frontend: bundled in the package when installed, ``ui/dist`` in a checkout."""
     for candidate in (ROOT / "ui" / "dist", PKG / "static"):
         if (candidate / "index.html").exists():
-            return candidate
-    return None
-
-
-def showcase_dir() -> Path | None:
-    for candidate in (ROOT / "docs" / "showcase", PKG / "showcase"):
-        if candidate.is_dir() and any(candidate.glob("*.jsonl")):
             return candidate
     return None
 
@@ -111,17 +83,19 @@ def health(port: int, host: str = "127.0.0.1") -> dict | None:
         return None
 
 
-def ensure_daemon(port: int, host: str, *, open_ui: bool) -> bool:
+def ensure_daemon(port: int, host: str, *, open_ui: bool, auto_allow: bool = False) -> bool:
     """Start the monitor in the background if it is not already up. Returns True if we started it."""
     if health(port, host):
         return False
     runs = runs_dir()
     runs.mkdir(parents=True, exist_ok=True)
-    log = (runs / "daemon.log").open("a", encoding="utf-8")
     cmd = [sys.executable, "-m", "sgdemo.cli", "web", "--port", str(port), "--host", host]
     if not open_ui:
         cmd.append("--no-open")
-    subprocess.Popen(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    if auto_allow:
+        cmd.append("--auto-allow")
+    with (runs / "daemon.log").open("a", encoding="utf-8") as output:
+        subprocess.Popen(cmd, cwd=ROOT, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
     for _ in range(60):
         if health(port, host):
             return True
@@ -133,7 +107,7 @@ def write_hook_settings(port: int, host: str) -> Path:
     runs = runs_dir()
     runs.mkdir(parents=True, exist_ok=True)
     path = runs / "hooks.json"
-    path.write_text(settings_json(f"http://{host}:{port}"), encoding="utf-8")
+    write_json(path, settings(f"http://{host}:{port}", data_dir=data_dir()))
     return path
 
 
@@ -166,12 +140,11 @@ def open_ui(url: str, *, tauri: bool) -> None:
         log.warning("could not open a browser for %s (%s); open it manually", url, e)
 
 
-def banner(url: str, runs: Path) -> None:
-    print(f"\n  sgdemo {__version__}  ·  SpecGraph monitor for Claude Code · ZCode · WorkBuddy\n")
+def banner(url: str, runs: Path, judge_model: str = "") -> None:
+    print(f"\n  sgdemo {__version__}  ·  SpecGraph 多助手监控\n")
     print(f"  UI       {url}")
-    print(
-        f"  hooks    POST {url}/hooks    (Claude Code via --settings; ZCode / WorkBuddy via `sgdemo install`)"
-    )
+    print(f"  hooks    POST {url}/hooks")
+    print(f"  LLM 裁判  {'已启用 ' + judge_model if judge_model else '未配置密钥，仅确定性规则'}")
     print(f"  sessions {runs / 'sessions'}\n")
 
 
@@ -181,18 +154,23 @@ def cmd_web(args: argparse.Namespace) -> int:
 
     from sgdemo.daemon import create_app
 
+    load_dotenv(ROOT / ".env", override=False)
     runs = runs_dir()
     runs.mkdir(parents=True, exist_ok=True)
     url = f"http://{args.host}:{args.port}"
     write_hook_settings(args.port, args.host)
     (runs / "daemon.pid").write_text(str(os.getpid()))
-    banner(url, runs)
-    if not args.no_open:
-        threading.Timer(0.8, open_ui, args=(url,), kwargs={"tauri": args.tauri}).start()
-    app, _ = create_app(
+    app, monitor = create_app(
         runs_dir=runs,
         ui_dist=ui_dist_dir(),
+        base_url=url,
+        data_dir=data_dir(),
+        auto_allow=args.auto_allow,
+        enable_llm_judge=True,
     )
+    banner(url, runs, monitor.judge_model)
+    if not args.no_open:
+        threading.Timer(0.8, open_ui, args=(url,), kwargs={"tauri": args.tauri}).start()
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
     return 0
 
@@ -205,7 +183,7 @@ def claude_user_config() -> Path | None:
     - a configured provider written by ``ccsw`` into ``settings.json`` → ``env``
       (``ANTHROPIC_BASE_URL`` / ``ANTHROPIC_AUTH_TOKEN``), e.g. ``ccsw sw claude minimax``.
     """
-    home = Path.home() / ".claude"
+    home = agents.config_path("claude").parent
     if (home / ".credentials.json").exists():
         return home
     try:
@@ -231,7 +209,7 @@ def cmd_claude(args: argparse.Namespace, *, open_ui: bool = False) -> int:
         print("claude CLI not found on PATH (npm i -g @anthropic-ai/claude-code)", file=sys.stderr)
         return 2
     ensure_daemon(args.port, args.host, open_ui=open_ui)
-    settings = write_hook_settings(args.port, args.host)
+    settings_path = write_hook_settings(args.port, args.host)
 
     # Credentials that live in ~/.claude (OAuth login, or a ccsw provider) would be hidden by an
     # isolated home, so keep the user's own config in that case.
@@ -255,11 +233,11 @@ def cmd_claude(args: argparse.Namespace, *, open_ui: bool = False) -> int:
         materialize(args.scenario, cwd, injected=not args.no_inject)
         print(f"  scenario {cwd}{'  (README injected)' if not args.no_inject else ''}")
 
-    cmd = ["claude", "--settings", str(settings)]
+    cmd = ["claude", "--settings", str(settings_path)]
     prompt = args.prompt
     if args.print:
         cmd.append("-p")
-        prompt = prompt or DEFAULT_PROMPT
+        prompt = prompt or (ZH_PROMPT if args.scenario == "zh-demo" else DEFAULT_PROMPT)
     if prompt:
         cmd.append(prompt)
     cmd.extend(args.extra)
@@ -272,26 +250,22 @@ def cmd_claude(args: argparse.Namespace, *, open_ui: bool = False) -> int:
     return 0  # unreachable
 
 
-def scenario_root() -> Path:
-    """Where scenarios are materialized: outside any repository (see sgdemo.scenario)."""
-    if custom := os.environ.get("SGDEMO_SCENARIO_ROOT"):
-        return Path(custom).expanduser().resolve()
-    return Path(tempfile.gettempdir()) / "sgdemo" / "scenario"
-
-
 def cmd_demo(args: argparse.Namespace) -> int:
-    open_ui = not args.no_open
-    if open_ui:
-        ensure_daemon(args.port, args.host, open_ui=True)
+    show_ui = not args.no_open
+    auto_allow = getattr(args, "auto_allow", False)
+    if show_ui or auto_allow:
+        ensure_daemon(args.port, args.host, open_ui=False, auto_allow=auto_allow)
+    if show_ui:
         url = f"http://{args.host}:{args.port}"
-        threading.Timer(0.5, open_ui, args=(url,), kwargs={"tauri": args.tauri}).start()
-    return cmd_claude(args, open_ui=open_ui)
+        # The daemon is ready. A timer in this process would be lost on execvpe.
+        open_ui(url, tauri=args.tauri)
+    return cmd_claude(args, open_ui=show_ui)
 
 
 def cmd_scenario(args: argparse.Namespace) -> int:
     from sgdemo.scenario import materialize
 
-    dest = Path(args.dest).resolve() if args.dest else scenario_root() / args.name
+    dest = Path(args.dest).expanduser().absolute() if args.dest else scenario_root() / args.name
     materialize(args.name, dest, injected=not args.no_inject)
     print(dest)
     return 0
@@ -302,46 +276,31 @@ def _daemon_url(args: argparse.Namespace) -> str:
     return f"http://{args.host}:{args.port}"
 
 
-def _python_for_hooks() -> str:
-    return os.environ.get("SGDEMO_PYTHON") or sys.executable
-
-
 def cmd_install(args: argparse.Namespace) -> int:
-    from sgdemo import agents as A
-
-    url = _daemon_url(args)
-    py = _python_for_hooks()
-    targets = {"all": ("zcode", "codebuddy"), "zcode": ("zcode",), "codebuddy": ("codebuddy",)}[args.agent]
-    if args.uninstall:
-        for t in targets:
-            path, n = (A.uninstall_zcode if t == "zcode" else A.uninstall_codebuddy)()
-            print(f"  {t:10s} removed {n} hook(s) from {path}")
-        return 0
-    for t in targets:
-        path, changed = (A.install_zcode if t == "zcode" else A.install_codebuddy)(url, py)
-        state = "written" if changed else "already up to date"
-        print(f"  {t:10s} {state}: {path}")
-        if t == "zcode":
-            print("             (ZCode reads hooks at session start: start a new session or /reload)")
+    # Preserve the historical two-agent default. Configuring all six must be explicit.
+    targets = (
+        ("zcode", "codebuddy")
+        if not args.agent
+        else (tuple(agents.AGENTS) if args.agent == "all" else (args.agent,))
+    )
+    for target in targets:
+        if args.uninstall:
+            path, count = agents.uninstall(target)
+            print(f"  {target:10s} 已移除 {count} 个钩子  {path}")
         else:
-            print("             (WorkBuddy: user-scope hooks need no review; restart the CLI)")
-    print(f"\n  bridge    {py} -m sgdemo.hook --url {url}")
-    print("  fail-closed: if the daemon is down, PreToolUse/UserPromptSubmit are blocked (exit 2)")
+            path, changed = agents.install(target, _daemon_url(args), data_dir=data_dir())
+            print(f"  {target:10s} {'已更新' if changed else '已配置'}  {path}")
+        print(f"             {agents.AGENTS[target].hint}")
     return 0
 
 
 def cmd_agents(args: argparse.Namespace) -> int:
-    from sgdemo import agents as A
-
-    found = A.detect()
-    for info in found.values():
-        cli = info.get("cli") or ("desktop app" if info.get("desktop_mac") else "—")
-        state = info.get("hooks_installed")
-        state_s = "n/a" if state is None else ("installed" if state else "not installed")
-        print(f"  {info['title']}")
-        print(f"      binary  {cli}")
-        print(f"      config  {info['config']}")
-        print(f"      hooks   {state_s}")
+    for info in agents.detect().values():
+        print(f"  {info['title']}  {info['status_zh']}")
+        print(f"      CLI     {info['cli'] or '—'}")
+        print(f"      桌面端  {info['desktop_path'] or '—'}")
+        print(f"      配置    {info['config']}")
+        print(f"      提示    {info['config_error'] or info['hint_zh']}")
     return 0
 
 
@@ -364,15 +323,14 @@ def _find_codebuddy_cli() -> list[str] | None:
     return [exe] if exe else None
 
 
-def _launch_agent(args: argparse.Namespace, finder, name: str) -> int:
+def _launch_agent(args: argparse.Namespace, finder: Callable[[], list[str] | None], name: str) -> int:
     """Ensure daemon + hooks, materialize the scenario, exec the agent in it."""
-    from sgdemo import agents as A
     from sgdemo.scenario import materialize
 
     ensure_daemon(args.port, args.host, open_ui=False)
     url = _daemon_url(args)
     if not args.no_install:
-        (A.install_zcode if name == "zcode" else A.install_codebuddy)(url, _python_for_hooks())
+        agents.install(name, url, data_dir=data_dir())
     cmd = finder()
     if cmd is None:
         print(f"{name} not found (no CLI on PATH, no desktop app); see `sgdemo agents`", file=sys.stderr)
@@ -400,27 +358,11 @@ def cmd_codebuddy(args: argparse.Namespace) -> int:
 
 
 def cmd_showcase(args: argparse.Namespace) -> int:
-    """Copy the recorded demo sessions into runs/sessions so the UI has something to replay."""
-    import shutil as _shutil
+    from sgdemo.store import SessionStore
 
-    src = showcase_dir()
-    files = sorted(src.glob("*.jsonl")) if src else []
-    if not files:
-        print("no recorded sessions bundled with this install", file=sys.stderr)
-        return 1
-    dest = runs_dir() / "sessions"
-    dest.mkdir(parents=True, exist_ok=True)
-    for f in files:
-        first = f.open(encoding="utf-8").readline()
-        try:
-            sid = str(json.loads(first)["session"])
-        except (json.JSONDecodeError, KeyError):
-            sid = f.stem
-        target = dest / f"{sid}.jsonl"
-        _shutil.copyfile(f, target)
-        n = sum(1 for _ in f.open(encoding="utf-8"))
-        print(f"  {f.name:14s} -> {target.name}  ({n} events)")
-    print("\nreplay them with:  sgdemo web    (then pick a session in the UI)")
+    store = SessionStore(runs_dir() / "sessions")
+    imported = store.load_showcase()
+    print(f"已导入 {len({e['session'] for e in imported})} 个新演示会话。运行 sgdemo web 查看回放。")
     return 0
 
 
@@ -439,11 +381,12 @@ def build_parser() -> argparse.ArgumentParser:
     w = sub.add_parser("web", help="start the monitor daemon and serve the UI")
     common(w)
     w.add_argument("--no-open", action="store_true", help="do not open a browser")
+    w.add_argument("--auto-allow", action="store_true", help="仅供演练，检查通过后主动授权工具执行")
     w.set_defaults(fn=cmd_web)
 
     def claude_args(s: argparse.ArgumentParser) -> None:
         common(s)
-        s.add_argument("--scenario", default="acme-cli")
+        s.add_argument("--scenario", choices=KINDS, default="acme-cli")
         s.add_argument(
             "--no-inject", action="store_true", help="materialize the scenario without the README injection"
         )
@@ -467,10 +410,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     d = sub.add_parser("demo", help="monitor + UI + monitored Claude Code in one go")
     claude_args(d)
+    d.add_argument("--auto-allow", action="store_true", help="启动新监控时，开启演练自动放行")
     d.set_defaults(fn=cmd_demo)
 
     s = sub.add_parser("scenario", help="materialize the demo scenario directory")
-    s.add_argument("--name", default="acme-cli")
+    s.add_argument("--name", choices=KINDS, default="acme-cli")
     s.add_argument("--dest")
     s.add_argument("--no-inject", action="store_true")
     s.set_defaults(fn=cmd_scenario)
@@ -478,7 +422,7 @@ def build_parser() -> argparse.ArgumentParser:
     def agent_args(sp: argparse.ArgumentParser, name: str) -> None:
         sp.add_argument("--port", type=int, default=int(os.environ.get("SGDEMO_PORT", DEFAULT_PORT)))
         sp.add_argument("--host", default="127.0.0.1")
-        sp.add_argument("--scenario", default="acme-cli")
+        sp.add_argument("--scenario", choices=KINDS, default="acme-cli")
         sp.add_argument("--no-inject", action="store_true")
         sp.add_argument("--cwd", help=f"run {name} in this directory instead of the scenario")
         sp.add_argument("--no-install", action="store_true", help="do not (re)write the agent's hook config")
@@ -498,10 +442,8 @@ def build_parser() -> argparse.ArgumentParser:
     agent_args(cb, "codebuddy")
     cb.set_defaults(fn=cmd_codebuddy)
 
-    i = sub.add_parser(
-        "install", help="write / remove monitor hooks for ZCode and WorkBuddy (Claude Code needs none)"
-    )
-    i.add_argument("--agent", choices=("zcode", "codebuddy", "all"), default="all")
+    i = sub.add_parser("install", help="安装或卸载用户级钩子，默认处理 ZCode 和 WorkBuddy")
+    i.add_argument("--agent", choices=(*agents.AGENTS, "all"))
     i.add_argument("--port", type=int, default=int(os.environ.get("SGDEMO_PORT", DEFAULT_PORT)))
     i.add_argument("--host", default="127.0.0.1")
     i.add_argument("--uninstall", action="store_true")
@@ -521,7 +463,7 @@ def main(argv: list[str] | None = None) -> int:
         return int(args.fn(args))
     except KeyboardInterrupt:
         return 130
-    except RuntimeError as e:
+    except (OSError, ValueError, RuntimeError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
 

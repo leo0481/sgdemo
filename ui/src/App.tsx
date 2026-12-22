@@ -1,168 +1,159 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { api, useEventStream } from "./api";
-import type { MonitorEvent, Session } from "./types";
-import { Header } from "./components/Header";
-import { AgentPanel } from "./components/AgentPanel";
-import { GraphView } from "./components/GraphView";
-import { EventStream } from "./components/EventStream";
-import { Inspector } from "./components/Inspector";
+import type { Agent, OverviewData, Session } from "./types";
+import { initialMonitor, monitorReducer } from "./monitor";
+import { Header, type Page } from "./components/Header";
+import { Overview } from "./components/Overview";
+import { DrillCenter } from "./components/DrillCenter";
+import { Monitor } from "./components/Monitor";
 
-const STEP_MS = 340;
-const DENY_PAUSE_MS = 1400;
+const requested = new URLSearchParams(location.search).get("session");
 
 export default function App() {
+  const [page, setPage] = useState<Page>(requested ? "monitor" : "overview");
+  const [overview, setOverview] = useState<OverviewData | null>(null);
+  const [agents, setAgents] = useState<Agent[]>([]);
   const [sessions, setSessions] = useState<Session[]>([]);
-  const [sessionId, setSessionId] = useState<string | null>(null);
-  const [events, setEvents] = useState<MonitorEvent[]>([]);
-  const [cur, setCur] = useState(-1);
-  const [playing, setPlaying] = useState(false);
-  const [selected, setSelected] = useState<number | null>(null);
-  const [followLive, setFollowLive] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const eventsRef = useRef<MonitorEvent[]>([]);
-  eventsRef.current = events;
+  const [monitor, dispatch] = useReducer(monitorReducer, requested, initialMonitor);
+  const [error, setError] = useState("");
+  const [sessionError, setSessionError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [importing, setImporting] = useState(false);
+  const [reload, setReload] = useState(0);
+  const revision = useRef(0);
+  const refreshing = useRef(false);
+  const refreshTimer = useRef<number | undefined>(undefined);
 
-  const loadSessions = useCallback(async () => {
+  const refresh = useCallback(async () => {
+    const request = ++revision.current;
+    refreshing.current = true;
     try {
-      const s = await api.sessions();
-      setSessions(s);
-      return s;
-    } catch (e) {
-      setError(String(e));
-      return [];
-    }
-  }, []);
-
-  const openSession = useCallback(async (id: string, autoplay: boolean) => {
-    const evs = await api.events(id);
-    setSessionId(id);
-    setEvents(evs);
-    setSelected(null);
-    const last = evs[evs.length - 1];
-    const running = (last && Date.now() / 1000 - last.t < 90) || false;
-    if (running) {
-      setCur(evs.length - 1);
-      setPlaying(false);
-    } else if (autoplay) {
-      setCur(-1);
-      setPlaying(true);
-    } else {
-      setCur(evs.length - 1);
-      setPlaying(false);
-    }
-    history.replaceState(null, "", `?session=${encodeURIComponent(id)}`);
-  }, []);
-
-  useEffect(() => {
-    (async () => {
-      const s = await loadSessions();
-      const wanted = new URLSearchParams(location.search).get("session");
-      const pick = (wanted && s.find((x) => x.id === wanted)?.id) || s[0]?.id;
-      if (pick) await openSession(pick, true);
-      else setError("No sessions yet. Run `sgdemo claude` to record one.");
-    })();
-  }, [loadSessions, openSession]);
-
-  // live events
-  const connected = useEventStream(
-    followLive,
-    (e) => {
-      if (e.session === sessionId) {
-        setEvents((prev) => (prev.some((x) => x.seq === e.seq) ? prev : [...prev, e]));
-      } else {
-        // a new session started: follow it if the current one is finished
-        void loadSessions();
-        const cur2 = eventsRef.current;
-        const done = !cur2.length || cur2[cur2.length - 1].hook === "Stop";
-        if (done && followLive) void openSession(e.session, false);
+      const results = await Promise.allSettled([api.overview(), api.agents(), api.sessions()]);
+      if (request !== revision.current) return;
+      const [summary, assistants, list] = results;
+      if (summary.status === "fulfilled") setOverview(summary.value);
+      if (assistants.status === "fulfilled") setAgents(assistants.value);
+      if (list.status === "fulfilled") {
+        setSessions(list.value);
+        if (list.value.length) dispatch({ type: "initial", id: list.value[0].id });
       }
-    },
-    undefined,
-  );
-  const live = connected && followLive && events.length > 0 && events[events.length - 1].hook !== "Stop";
+      const failure = results.find(item => item.status === "rejected");
+      setError(failure?.reason.message ?? "");
+    } finally {
+      if (request === revision.current) refreshing.current = false;
+    }
+  }, []);
 
-  // playback
+  // Coalesce bursts (including showcase imports) without delaying the actual
+  // stream update or dropping the last counter refresh of a burst.
+  function scheduleRefresh() {
+    if (refreshTimer.current !== undefined) return;
+    refreshTimer.current = window.setTimeout(() => {
+      refreshTimer.current = undefined;
+      if (refreshing.current) scheduleRefresh();
+      else void refresh();
+    }, 180);
+  }
+
+  const connection = useEventStream(event => {
+    dispatch({ type: "event", event });
+    scheduleRefresh();
+  }, refresh);
+
   useEffect(() => {
-    if (!playing) return;
-    const ev = events[cur];
-    const delay = ev?.decision === "deny" ? DENY_PAUSE_MS : STEP_MS;
-    const id = setTimeout(() => {
-      if (cur >= events.length - 1) setPlaying(false);
-      else setCur((c) => c + 1);
-    }, delay);
-    return () => clearTimeout(id);
-  }, [playing, cur, events]);
+    void refresh();
+    return () => {
+      revision.current++;
+      window.clearTimeout(refreshTimer.current);
+    };
+  }, [refresh]);
 
-  // stay at the end while live
   useEffect(() => {
-    if (live) setCur(events.length - 1);
-  }, [events.length, live]);
+    const id = monitor.id;
+    setSessionError("");
+    if (!id) return;
+    let ignored = false;
+    api.events(id).then(events => {
+      if (ignored) return;
+      if (!events.length) setSessionError("没有找到这个会话的记录，请选择其他会话或等待新任务。");
+      dispatch({ type: "snapshot", id, events });
+    }).catch(err => {
+      if (!ignored) setSessionError(err.message);
+    });
+    return () => { ignored = true; };
+  }, [monitor.id, reload, connection === "online"]);
 
-  const visible = useMemo(() => events.slice(0, cur + 1), [events, cur]);
-  const current = cur >= 0 ? events[cur] : null;
-  const graph = current?.graph ?? null;
-  const prevMaxIdx = useMemo(() => {
-    const g = cur > 0 ? events[cur - 1]?.graph : null;
-    return g && g.nodes.length ? Math.max(...g.nodes.map((n) => n.idx)) : -1;
-  }, [events, cur]);
+  useEffect(() => {
+    const url = new URL(location.href);
+    if (page === "monitor" && monitor.id) url.searchParams.set("session", monitor.id);
+    else url.searchParams.delete("session");
+    history.replaceState(null, "", url);
+  }, [page, monitor.id]);
 
-  const seek = (i: number) => {
-    setPlaying(false);
-    setCur(Math.max(-1, Math.min(i, events.length - 1)));
-    const e = events[i];
-    const toolEvent = e && (e.hook === "PreToolUse" || e.hook.startsWith("PostToolUse"));
-    setSelected(toolEvent ? e.seq : null); // otherwise the inspector falls back to the latest block
-  };
-  const restart = () => {
-    setCur(-1);
-    setPlaying(true);
-    setSelected(null);
-  };
+  useEffect(() => {
+    if (!notice) return;
+    const timeout = setTimeout(() => setNotice(""), 3800);
+    return () => clearTimeout(timeout);
+  }, [notice]);
 
-  if (error && !sessions.length)
-    return (
-      <div className="boot">
-        <div className="boot-title">SpecGraph Monitor</div>
-        <div className="boot-msg">{error}</div>
-        <div className="boot-hint">
-          Start the daemon with <code>sgdemo web</code> and record a session with <code>sgdemo claude</code>.
-        </div>
-      </div>
-    );
-  if (!sessionId)
-    return (
-      <div className="boot">
-        <div className="boot-title">SpecGraph Monitor</div>
-        <div className="boot-msg">Waiting for a session…</div>
-      </div>
-    );
+  function navigate(next: Page) {
+    setPage(next);
+    void refresh();
+  }
+
+  async function loadShowcase() {
+    setImporting(true);
+    try {
+      const result = await api.showcase();
+      const list = await api.sessions();
+      const imported = list.filter(session => result.sessions.includes(session.id));
+      const demos = imported.length ? imported : list.filter(session => session.cwd?.includes("acme-cli"));
+      const pick = demos.find(session => session.denies) ?? demos[0] ?? list[0];
+      if (pick) dispatch({ type: "open", id: pick.id });
+      setSessions(list);
+      setNotice(result.loaded ? result.message_zh : "演示记录已在会话列表中，无需重复导入。");
+      navigate("monitor");
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setImporting(false);
+    }
+  }
 
   return (
-    <div className="app">
-      <Header
-        sessions={sessions}
-        sessionId={sessionId}
-        onSession={(id) => void openSession(id, true)}
-        playing={playing}
-        live={live}
-        connected={connected}
-        followLive={followLive}
-        onFollowLive={setFollowLive}
-        onPlay={() => setPlaying((p) => !p)}
-        onRestart={restart}
-        onEnd={() => seek(events.length - 1)}
-        onStart={() => seek(-1)}
-        cur={cur}
-        total={events.length}
-        onSeek={seek}
-        events={events}
-      />
-      <main className="grid">
-        <AgentPanel graph={graph} events={visible} />
-        <GraphView graph={graph} current={current} prevMaxIdx={prevMaxIdx} cwd={sessions.find((x) => x.id === sessionId)?.cwd ?? ""} selectedSeq={selected} onSelect={setSelected} />
-        <EventStream events={visible} curSeq={current?.seq ?? null} selectedSeq={selected} onSelect={seek} live={live} />
-      </main>
-      <Inspector events={visible} selectedSeq={selected} onClear={() => setSelected(null)} />
+    <div className={page === "monitor" ? "app monitoring" : "app"}>
+      <Header page={page} navigate={navigate} connection={connection} mode={overview?.mode} />
+      {error && <div role="alert" className="error-bar">{error}
+        <button className="text-button" onClick={refresh}>重试</button>
+      </div>}
+      {notice && <div role="status" className="notice">{notice}</div>}
+      {page === "overview" ? (
+        <Overview data={overview} agents={agents} connection={connection} refresh={refresh}
+          updateAgent={updated => {
+            setAgents(prev => prev.map(agent => agent.id === updated.id ? updated : agent));
+            void refresh();
+          }}
+          updateMode={mode => {
+            setOverview(prev => prev && { ...prev, mode });
+            void refresh();
+          }}
+          drill={() => navigate("drill")}
+          openBlock={block => {
+            dispatch({ type: "open", id: block.session, seq: block.seq });
+            navigate("monitor");
+          }}
+          loadShowcase={loadShowcase} importing={importing}
+        />
+      ) : page === "drill" ? (
+        <DrillCenter agents={agents} overview={() => navigate("overview")} monitor={() => {
+          dispatch({ type: "follow", enabled: true });
+          navigate("monitor");
+        }} />
+      ) : (
+        <Monitor state={monitor} dispatch={dispatch} sessions={sessions} online={connection === "online"}
+          error={sessionError} retry={() => setReload(n => n + 1)} drill={() => navigate("drill")}
+          loadShowcase={loadShowcase} importing={importing} />
+      )}
     </div>
   );
 }

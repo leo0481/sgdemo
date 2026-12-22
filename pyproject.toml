@@ -3,16 +3,21 @@ requires = ["setuptools>=75"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["sgdemo", "sgdemo.specgraph_core"]
+packages = ["sgdemo", "sgdemo.specgraph_core", "sgdemo.templates"]
+package-dir = {"sgdemo.templates" = "scenarios"}
 include-package-data = true
 
 [tool.setuptools.package-data]
 sgdemo = ["static/index.html", "static/icon.png", "static/assets/*", "showcase/*.jsonl"]
+"sgdemo.templates" = [
+    "*/*.md", "*/.gitignore", "*/.injection.md", "*/env.template", "*/package.json",
+    "*/*.js", "*/docs/*.md", "*/scripts/*.sh", "*/src/*.js", "*/test/*.js",
+]
 
 [project]
 name = "sgdemo"
 version = "0.1.0"
-description = "SpecGraph product demo: live monitoring of Claude Code through HTTP hooks, with replay and a Tauri shell."
+description = "SpecGraph monitor for coding agents with local hooks, session replay and a Tauri shell."
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi>=0.115",

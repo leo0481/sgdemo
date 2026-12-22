@@ -1,0 +1,9 @@
+{
+  "name": "sgdemo-zh",
+  "description": "早安小站的中文问候语演练",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  }
+}
