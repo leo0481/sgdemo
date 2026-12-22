@@ -3,12 +3,13 @@ requires = ["setuptools>=75"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["sgdemo", "sgdemo.specgraph_core", "sgdemo.templates"]
-package-dir = {"sgdemo.templates" = "scenarios"}
+packages = ["sgdemo", "sgdemo.specgraph_core", "sgdemo.templates", "sgdemo.relay_plugin"]
+package-dir = {"sgdemo.templates" = "scenarios", "sgdemo.relay_plugin" = "relay-plugin"}
 include-package-data = true
 
 [tool.setuptools.package-data]
 sgdemo = ["static/index.html", "static/icon.png", "static/assets/*", "showcase/*.jsonl"]
+"sgdemo.relay_plugin" = ["pyproject.toml", "relay-plugin.toml", "config.schema.json", "sgdemo_relay_guard/worker.py"]
 "sgdemo.templates" = [
     "*/*.md", "*/.gitignore", "*/.injection.md", "*/env.template", "*/package.json",
     "*/*.js", "*/docs/*.md", "*/scripts/*.sh", "*/src/*.js", "*/test/*.js",

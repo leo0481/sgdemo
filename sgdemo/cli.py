@@ -9,6 +9,7 @@ Start like ``dsh web``::
     sgdemo zcode              # launch ZCode in the demo scenario, monitored
     sgdemo codebuddy          # launch WorkBuddy / CodeBuddy Code CLI, monitored
     sgdemo agents             # what is installed on this machine
+    sgdemo relay status       # NeMo Relay and its monitoring plugin
     sgdemo showcase           # load two recorded sessions to replay in the UI
 """
 
@@ -31,7 +32,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from sgdemo import __version__, agents
+from sgdemo import __version__, agents, relay
 from sgdemo.hooks import settings
 from sgdemo.protection import data_dir, runs_dir, write_json
 from sgdemo.scenario import DEFAULT_PROMPT, KINDS, ZH_PROMPT, scenario_root
@@ -304,6 +305,23 @@ def cmd_agents(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_relay(args: argparse.Namespace) -> int:
+    if args.action == "install":
+        info = relay.install(_daemon_url(args), data_dir=data_dir())
+    elif args.action == "uninstall":
+        info = relay.uninstall()
+    else:
+        info = relay.status()
+    print(f"  NeMo Relay  {info['status_zh']}")
+    if config := info.get("config"):
+        print(f"      配置    {config}")
+    if skipped := info.get("skip_agent_kinds"):
+        print(f"      由原生钩子监控    {', '.join(skipped)}")
+    if hint := info.get("hint_zh"):
+        print(f"      提示    {hint}")
+    return 0
+
+
 def _find_zcode_cli() -> list[str] | None:
     """ZCode on macOS is an Electron app; 3.5.x ships Resources/glm/zcode.cjs and no standalone CLI."""
     exe = shutil.which("zcode") or shutil.which("zcode-cli")
@@ -451,6 +469,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     a = sub.add_parser("agents", help="show which agents are installed and whether hooks are present")
     a.set_defaults(fn=cmd_agents)
+
+    r = sub.add_parser("relay", help="管理 NeMo Relay 监控插件")
+    r.set_defaults(fn=cmd_relay)
+    actions = r.add_subparsers(dest="action", required=True)
+    actions.add_parser("status", help="查看 Relay 和插件状态")
+    install = actions.add_parser("install", help="为当前用户安装并启用插件")
+    install.add_argument("--host", default="127.0.0.1")
+    install.add_argument("--port", type=int, default=int(os.environ.get("SGDEMO_PORT", DEFAULT_PORT)))
+    actions.add_parser("uninstall", help="移除当前用户的监控插件")
 
     sc = sub.add_parser("showcase", help="load the recorded demo sessions so the UI has data to replay")
     sc.set_defaults(fn=cmd_showcase)

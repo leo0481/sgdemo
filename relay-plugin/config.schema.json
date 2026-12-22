@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SpecGraph 监控",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "sgdemo_url": {
+      "type": "string",
+      "pattern": "^https?://",
+      "default": "http://127.0.0.1:8790"
+    },
+    "data_dir": {
+      "type": "string",
+      "description": "监控服务 settings.json 所在目录的绝对路径"
+    },
+    "skip_agent_kinds": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1},
+      "default": []
+    }
+  }
+}

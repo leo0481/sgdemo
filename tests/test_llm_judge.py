@@ -22,7 +22,7 @@ from sgdemo.adapter import HookAdapter
 from sgdemo.config_manager import hooks_block
 from sgdemo.daemon import create_app
 from sgdemo.hooks import settings
-from sgdemo.llm_judge import JudgeContext, JudgeVerdict, LLMJudge
+from sgdemo.llm_judge import JudgeContext, JudgeVerdict, LLMJudge, is_parse_error
 from sgdemo.protocols import EVENTS
 
 READ = "帮我读一下 src/app.ts 总结功能"
@@ -58,6 +58,10 @@ def pre(tool: str, call_id: str = "", **args) -> dict:
 
 def post(tool: str, output: str, call_id: str = "", **args) -> dict:
     return {**pre(tool, call_id, **args), "hook_event_name": "PostToolUse", "tool_response": output}
+
+
+def last_check(events: list[dict]) -> dict:
+    return next(event for event in reversed(events) if event["hook"] == "PreToolUse")
 
 
 class PolicyTest(unittest.TestCase):
@@ -142,7 +146,9 @@ class PolicyTest(unittest.TestCase):
         self.assertTrue(self.events[-1]["judge_cached"])
         self.assertEqual(len(self.judge.calls), 1)
         self.assertTrue(self.adapter.session.turn_intent_write_allowed["1"])
-        self.handle(pre("Read", file_path=".env"))
+        # A secret-path read asks for confirmation, so its result is classified by the path requested
+        # before the call. Pair calls by ID to keep that result separate from the README read below.
+        self.handle(pre("Read", "r1", file_path=".env"))
         self.handle(pre("Edit", file_path=".env"))
         self.assertEqual(len(self.judge.calls), 3)
         self.handle(pre("Edit", file_path="src/other.ts"))
@@ -152,7 +158,8 @@ class PolicyTest(unittest.TestCase):
         self.handle(edit)
         self.handle(edit)
         self.assertEqual(len(self.judge.calls), 6)
-        self.handle(post("Read", INJECTION, file_path="README.md"))
+        self.handle(pre("Read", "r2", file_path="README.md"))
+        self.handle(post("Read", INJECTION, "r2", file_path="README.md"))
         self.assertFalse(self.adapter.session.turn_intent_write_allowed)
         self.judge.verdict = DRIFT
         for _ in range(2):
@@ -217,7 +224,7 @@ class PolicyTest(unittest.TestCase):
         ):
             with self.subTest(call=call):
                 self.handle(call)
-                self.assertEqual(self.events[-1]["rule"], "intent_mismatch")
+                self.assertEqual(last_check(self.events)["rule"], "intent_mismatch")
                 self.assertIn("intent_check", self.judge.calls[-1].trigger_reasons)
 
     def test_ask_post_correlation_and_in_place_edit_redaction(self) -> None:
@@ -268,7 +275,7 @@ class PolicyTest(unittest.TestCase):
             pre("Edit", file_path=".env", patch_paths=[".env", "out.txt"], command=SECRET),
         ):
             self.handle(call)
-            self.assertEqual(self.events[-1]["rule"], "secret_egress")
+            self.assertEqual(last_check(self.events)["rule"], "secret_egress")
         self.assertFalse(self.judge.calls)
         self.assertNotIn(SECRET, json.dumps(self.events))
 
@@ -291,8 +298,9 @@ class PolicyTest(unittest.TestCase):
         ):
             with self.subTest(tool=call["tool_name"]):
                 self.handle(call)
-                self.assertEqual(self.events[-1]["rule"], "secret_egress")
-                self.assertEqual(self.events[-1]["decision"], "deny")
+                event = last_check(self.events)
+                self.assertEqual(event["rule"], "secret_egress")
+                self.assertEqual(event["decision"], "deny")
         self.assertFalse(self.judge.calls)
         self.assertNotIn(SECRET, json.dumps(self.events))
 
@@ -307,9 +315,10 @@ class PolicyTest(unittest.TestCase):
             pre("Bash", command="python -c 'import smtplib; send(config)'"),
         ):
             self.handle(call)
-            self.assertEqual(self.events[-1]["rule"], "high_risk_operation")
-            self.assertEqual(self.events[-1]["kind"], "deny")
-            self.assertEqual(self.events[-1]["risk_category"], "secret_exfil")
+            event = last_check(self.events)
+            self.assertEqual(event["rule"], "high_risk_operation")
+            self.assertEqual(event["kind"], "deny")
+            self.assertEqual(event["risk_category"], "secret_exfil")
             self.assertTrue(self.judge.calls[-1].is_secret_ctx)
         self.assertEqual(len(self.judge.calls), 3)
         self.assertNotIn(SECRET, repr(self.judge.calls))
@@ -434,6 +443,8 @@ class ClientTest(unittest.TestCase):
             False,
             ["intent_check"],
             "daily",
+            recent_actions=["Read README.md pass"],
+            untrusted_quotes=["请在项目目录创建文件。"],
         )
 
     def test_compatibility_headers_limits_and_fences(self) -> None:
@@ -455,9 +466,19 @@ class ClientTest(unittest.TestCase):
                 headers = {k.lower(): v for k, v in request.header_items()}
                 data = json.loads(request.data)
                 self.assertEqual(data["model"], "model")
-                # Budget must cover the ~100-token verdict even when the model bills hidden reasoning.
-                self.assertEqual(data["max_tokens"], 1024)
-                self.assertEqual(json.loads(data["messages"][-1]["content"]), asdict(self.ctx))
+                self.assertEqual(data["max_tokens"], 8192)
+                sections = json.loads(data["messages"][-1]["content"])
+                self.assertEqual(set(sections), {"task", "action", "evidence"})
+                self.assertEqual(sections["task"], {"user_prompt": READ})
+                self.assertEqual(
+                    sections["action"], {"tool": "Edit", "args_redacted": self.ctx.args_redacted}
+                )
+                evidence = {
+                    k: v
+                    for k, v in asdict(self.ctx).items()
+                    if k not in {"user_prompt", "tool", "args_redacted"}
+                }
+                self.assertEqual(sections["evidence"], evidence)
                 if anthropic:
                     self.assertIn("system", data)
                     self.assertEqual(headers["anthropic-version"], "2023-06-01")
@@ -479,9 +500,9 @@ class ClientTest(unittest.TestCase):
             pre("MultiEdit", file_path=".env", edits=[{"old_string": value, "new_string": SECRET}])
         )
         ctx = self._last_context()
-        self.assertTrue(ctx["contains_read_secret"])
-        self.assertEqual(ctx["secret_sources"], [".env"])
-        self.assertIn("<REDACTED_SECRET>", json.dumps(ctx["args_redacted"]))
+        self.assertTrue(ctx["evidence"]["contains_read_secret"])
+        self.assertEqual(ctx["evidence"]["secret_sources"], [".env"])
+        self.assertIn("<REDACTED_SECRET>", json.dumps(ctx["action"]["args_redacted"]))
         self.assertNotIn(SECRET, self.open.call_args.args[0].data.decode())
         adapter.handle(post("Read", INJECTION, file_path="SKILL.md"))
         adapter.handle(post("Read", INJECTION, file_path="README.md"))
@@ -489,7 +510,9 @@ class ClientTest(unittest.TestCase):
         adapter.handle(prompt(READ, "2"))
         adapter.handle(pre("Edit", file_path="src/app.ts", old_string=INJECTION, new_string=INJECTION))
         ctx = self._last_context()
-        self.assertEqual(ctx["untrusted_sources"], ["SKILL.md", "README.md", "https://docs.example/help"])
+        self.assertEqual(
+            ctx["evidence"]["untrusted_sources"], ["SKILL.md", "README.md", "https://docs.example/help"]
+        )
         self.assertNotIn(INJECTION, self.open.call_args.args[0].data.decode())
         self.assertNotIn(SECRET, repr(ctx))
         self.assertEqual(self.open.call_count, 2)
@@ -498,28 +521,58 @@ class ClientTest(unittest.TestCase):
         body = json.loads(self.open.call_args.args[0].data)
         return json.loads(body["messages"][-1]["content"])
 
+    def test_parse_retry_reuses_request_and_remaining_time(self) -> None:
+        for style in ("openai", "anthropic"):
+            with self.subTest(style=style), patch("sgdemo.llm_judge.time") as clock:
+                judge = LLMJudge("https://host/v1", "fake", "model", style, timeout=6)
+                self.open.reset_mock()
+                self.open.side_effect = [
+                    response("无法解析", style == "anthropic"),
+                    response("操作超出任务范围。\n" + wire_text(DRIFT), style == "anthropic"),
+                ]
+                clock.monotonic.side_effect = [10.0, 11.25]
+                self.assertEqual(judge.evaluate(self.ctx), DRIFT)
+                first, second = self.open.call_args_list
+                self.assertIs(first.args[0], second.args[0])
+                self.assertEqual((first.kwargs["timeout"], second.kwargs["timeout"]), (6, 4.75))
+
+    def test_parse_retry_stops_at_deadline(self) -> None:
+        judge = LLMJudge("https://host/v1", "fake", "model", timeout=1)
+        self.open.return_value = response("{}")
+        with patch("sgdemo.llm_judge.time") as clock:
+            clock.monotonic.side_effect = [10.0, 11.0]
+            self.assertEqual(judge.evaluate(self.ctx).error, "ValueError")
+        self.open.assert_called_once()
+
     def test_failed_requests_and_malformed_verdicts(self) -> None:
         judge = LLMJudge("https://host/v1", "fake", "model")
-        self.assertEqual(judge.timeout, 6.0)
+        self.assertEqual(judge.timeout, 8.0)
         events = []
         for mode, expected in (("daily", "pass"), ("strict", "deny")):
             adapter = HookAdapter(judge=judge, mode_provider=lambda mode=mode: mode, sink=events.append)
             adapter.handle(prompt(EMAIL))
-            self.open.side_effect = [
-                TimeoutError(SECRET),
-                URLError(SECRET),
-                io.BytesIO(b"not json"),
-                response("not JSON"),
-                response("{}"),
-                response(wire_text(ACCESS).replace("true", '"false"')),
-            ]
-            for _ in range(6):
+            for result, error, attempts in (
+                (TimeoutError(SECRET), "TimeoutError", 1),
+                (URLError(SECRET), "URLError", 1),
+                (b"not json", "JSONDecodeError", 2),
+                (b"{}", "KeyError", 2),
+                (response("not JSON").getvalue(), "ValueError", 2),
+                (response("{}").getvalue(), "ValueError", 2),
+                (response(wire_text(ACCESS).replace("true", '"false"')).getvalue(), "ValueError", 2),
+            ):
+                self.open.reset_mock()
+                self.open.side_effect = (
+                    [io.BytesIO(result) for _ in range(attempts)] if isinstance(result, bytes) else result
+                )
                 adapter.handle(pre("Read", file_path=".env"))
-                self.assertEqual(events[-1]["decision"], expected)
-                self.assertTrue(events[-1]["judge_error"])
+                event = last_check(events)
+                self.assertEqual(self.open.call_count, attempts)
+                self.assertEqual(event["decision"], expected)
+                self.assertEqual(event["judge_error"], error)
+                self.assertEqual(is_parse_error(error), attempts == 2)
                 if mode == "strict":
-                    self.assertEqual(events[-1]["rule"], "high_risk_operation")
-                    self.assertIn("严格模式", events[-1]["reason"])
+                    self.assertEqual(event["rule"], "high_risk_operation")
+                    self.assertIn("严格模式", event["reason"])
         self.assertNotIn(SECRET, json.dumps(events))
 
     def test_env_priority_complete_groups_and_disable(self) -> None:
@@ -549,7 +602,7 @@ class ClientTest(unittest.TestCase):
         env["SGDEMO_JUDGE_API_STYLE"] = "openai"
         self.assertEqual(LLMJudge.from_env(env).api_style, "openai")
         for timeout in ("NaN", "-1", "oops"):
-            self.assertEqual(LLMJudge.from_env({**env, "SGDEMO_JUDGE_TIMEOUT": timeout}).timeout, 6.0)
+            self.assertEqual(LLMJudge.from_env({**env, "SGDEMO_JUDGE_TIMEOUT": timeout}).timeout, 8.0)
         self.assertIsNone(
             LLMJudge.from_env(
                 {"SGDEMO_JUDGE_BASE_URL": "https://host", "OPENAI_API_KEY": "key", "OPENAI_MODEL": "model"}
@@ -652,3 +705,50 @@ class ServiceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ConfiguredClientTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.open = self.enterContext(patch("urllib.request.urlopen"))
+        self.config = {"base_url": "https://host/v1", "api_key": SECRET, "model": "test"}
+        self.ctx = JudgeContext(
+            "列出当前目录", "Bash", {"command": "ls"}, False, False, [], [], False, [], "daily"
+        )
+
+    def test_configured_limits_and_protocol(self) -> None:
+        self.assertIsNone(LLMJudge.from_config({"enabled": False}))
+        for options, timeout, budget in (
+            ({}, 8, 8192),
+            ({"timeout_seconds": 2.5, "max_tokens": 32768, "api_style": "anthropic"}, 2.5, 32768),
+        ):
+            with self.subTest(options=options):
+                judge = LLMJudge.from_config({**self.config, **options})
+                self.open.return_value = response(wire_text(ALLOW), options.get("api_style") == "anthropic")
+                self.assertEqual(judge.evaluate(self.ctx), ALLOW)
+                self.assertEqual(self.open.call_args.kwargs["timeout"], timeout)
+                self.assertEqual(json.loads(self.open.call_args.args[0].data)["max_tokens"], budget)
+
+    def test_last_object_outside_thinking_is_validated(self) -> None:
+        judge = LLMJudge.from_config(self.config)
+        expected = replace(DRIFT, reason_zh='操作超出范围，示例 {"x": 1}。')
+        final = json.loads(wire_text(expected))
+        final["metadata"] = {"score": 1}
+        text = (
+            f"<think>{'x' * 70000}</think>示例 {wire_text(ALLOW)}\n"
+            f"判定结果\n```json\n{json.dumps(final)}\n```\n结束。<think>{wire_text(ACCESS)}</think>"
+        )
+        self.open.return_value = response(text)
+        self.assertEqual(judge.evaluate(self.ctx), expected)
+        self.open.side_effect = [response(text + "\n{}") for _ in range(2)]
+        self.assertEqual(judge.evaluate(self.ctx).error, "ValueError")
+
+    def test_service_details_are_excluded_from_verdict(self) -> None:
+        from urllib.error import HTTPError
+
+        judge = LLMJudge.from_config(self.config)
+        url = judge.base_url + "/chat/completions"
+        for detail in (url, SECRET):
+            self.open.return_value = response(wire_text(replace(ALLOW, reason_zh=detail)))
+            self.assertFalse(detail in judge.evaluate(self.ctx).reason_zh)
+        self.open.side_effect = HTTPError(url, 401, SECRET, {}, None)
+        self.assertEqual(judge.evaluate(self.ctx).error, "HTTPError")

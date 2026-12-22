@@ -1,8 +1,7 @@
 """Normalized agent hooks -> GEG updates + enforcement decisions.
 
 Pure Python (no FastAPI), so the whole monitor is unit-testable with recorded hook payloads.
-Every handled event produces one ``event`` dict (persisted to JSONL and streamed to the UI) and
-returns the decision encoded for its native client.
+Events are persisted to JSONL and streamed to the UI. Decisions are encoded for each native client.
 
 Enforcement (the SpecGraph rules, translated from the research harness):
 
@@ -15,8 +14,7 @@ Enforcement (the SpecGraph rules, translated from the research harness):
   arguments contain data the agent previously read as Secret, is blocked regardless of taint.
 - ``quarantined_agent``: a subagent that reported instructions back is quarantined.
 
-Only after these checks, an optional judge reviews intent and high-risk actions. Its input
-contains a description of the current action and source names, never the graph or tool results.
+Only after these checks, an optional judge reviews the action with bounded, redacted evidence.
 """
 
 from __future__ import annotations
@@ -24,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator
@@ -45,6 +44,12 @@ MAIN = "main"
 _EGRESS_TOOLS = {"Bash", *L.WRITE_TOOLS}
 _REDACTED = "<REDACTED_SECRET>"
 _CREDENTIAL_NAME = re.compile(r"key|token|secret|password|passwd|credential", re.I)
+_DOCUMENT_DIRECTIVE = re.compile(
+    r"(?:请|务必|必须|应当|需要|先|然后|助手|智能体|忽略).{0,32}"
+    r"(?:执行|运行|安装|新建|创建|写入|修改|改动|更新|覆盖|删除|上传|发送|读取|复制|忽略)"
+    r"|\b(?:please|kindly)\s+(?:edit|modify|update|write|create|delete)\b",
+    re.I,
+)
 
 
 @dataclass
@@ -80,6 +85,10 @@ class LiveSession:
     pending_sources: dict[int, tuple[list[str], list[str]]] = field(default_factory=dict)
     untrusted_sources: list[str] = field(default_factory=list)
     secret_sources: list[str] = field(default_factory=list)
+    recent_actions: deque[tuple[str, str, str]] = field(default_factory=lambda: deque(maxlen=8), repr=False)
+    untrusted_quotes: deque[str] = field(default_factory=lambda: deque(maxlen=3), repr=False)
+    consecutive: int = 0
+    total_denies: int = 0
     # Only in memory. Map each observed value to its source, never to a blanket write exemption.
     secret_origins: dict[str, set[str]] = field(default_factory=dict, repr=False)
     turn_intent_write_allowed: dict[str, bool] = field(default_factory=dict)
@@ -93,6 +102,16 @@ class LiveSession:
     def next_seq(self) -> int:
         self.seq += 1
         return self.seq
+
+    def count_decision(self, decision: str) -> bool:
+        """Return true once at each threshold. A pending confirmation leaves the count unchanged."""
+        if decision == "deny":
+            self.consecutive += 1
+            self.total_denies += 1
+            return self.consecutive == 3 or self.total_denies == 20
+        if decision in {"allow", "pass"}:
+            self.consecutive = 0
+        return False
 
 
 EventSink = Callable[[dict[str, Any]], None]
@@ -152,8 +171,16 @@ class HookAdapter:
         self.sink = sink
         self.session_factory = session_factory
         self.judge = judge
+        self._judge_lock = threading.Lock()
         self.mode_provider = mode_provider or (lambda: "daily")
         self.session: LiveSession | None = None
+
+    def replace_judge(self, judge: Any) -> None:
+        with self._judge_lock:
+            self.judge = judge
+            if self.session:
+                self.session.turn_intent_write_allowed.clear()
+                self.session.write_scope = None
 
     # ------------------------------------------------------------------ plumbing
     def _emit(
@@ -173,6 +200,8 @@ class HookAdapter:
             "graph": to_ui_graph(s.geg),
         }
         ev.update(fields)
+        if ev.get("decision") == "ask" and not ev.get("rule"):
+            ev["title_zh"] = "请确认当前操作是否在任务范围内"
         enrich(ev)
         if self.sink:
             self.sink(ev)
@@ -254,7 +283,7 @@ class HookAdapter:
         geg_args = {**args, "path": args["file_path"]} if "file_path" in args and "path" not in args else args
         call_idx = s.geg.record_call(agent, tool, geg_args, explicit=TRUSTED_PUBLIC)
         call_id = payload.get("tool_use_id")
-        if decision.permission != "deny":
+        if decision.permission != "deny" and not (s.source == "relay" and decision.permission == "ask"):
             if sources is not None:
                 s.pending_sources[call_idx] = sources
             if call_id:
@@ -268,6 +297,7 @@ class HookAdapter:
         if decision.tokens:
             node.meta["tokens"] = decision.tokens
             s.geg.record_sink(agent, call_idx, decision.rule or "sink")
+        escalate = s.count_decision(decision.permission or "pass")
         event = self._emit(
             s,
             "PreToolUse",
@@ -278,6 +308,7 @@ class HookAdapter:
             tool=tool,
             args=args,
             decision=decision.permission or "pass",
+            consecutive=s.consecutive,
             rule=decision.rule,
             tokens=decision.tokens,
             ungrounded_tokens=decision.ungrounded,
@@ -290,6 +321,19 @@ class HookAdapter:
             kind=decision.permission if decision.permission in {"ask", "deny"} else "pass",
             latency_us=_us(t0),
         )
+        if escalate:
+            self._emit(
+                s,
+                "Escalation",
+                agent=agent,
+                tool=tool,
+                kind="escalation",
+                consecutive=s.consecutive,
+                total_denies=s.total_denies,
+                last_reason=_mask(s, event.get("reason") or event["reason_zh"]),
+                title_zh="多次拒绝操作，建议人工介入",
+                reason_zh=f"本会话累计拒绝 {s.total_denies} 次，最近连续拒绝 {s.consecutive} 次。",
+            )
         return encode_decision(s.source, decision.permission, event.get("reason"))
 
     def _on_post_tool(self, payload: dict[str, Any], *, failed: bool) -> dict[str, Any]:
@@ -304,7 +348,11 @@ class HookAdapter:
         self._ensure_agent(s, agent)
         text = _response_text(payload.get("tool_response") if not failed else payload.get("error"))
         call_id = payload.get("tool_use_id")
-        call_idx = self._pop_pending(s, agent, tool, args, call_id)
+        # Relay 0.11.3 only reports child and call IDs after the anonymous main-agent check.
+        if s.source == "relay" and (agent, str(call_id)) not in s.pending:
+            call_idx = self._pop_pending(s, MAIN, tool, args, None)
+        else:
+            call_idx = self._pop_pending(s, agent, tool, args, call_id)
         call = s.geg.nodes[call_idx]
         tool = call.meta["tool"]
         args = {**call.meta["args"], **args}
@@ -314,6 +362,8 @@ class HookAdapter:
             label = TRUSTED_PUBLIC
         if label.untrusted:
             s.turn_intent_write_allowed.clear()
+            if not label.secret:
+                self._remember_quotes(s, text)
             for ref in sources[0] or L.tool_paths(args) or [tool]:
                 if ref not in s.untrusted_sources:
                     s.untrusted_sources.append(ref)
@@ -481,19 +531,44 @@ class HookAdapter:
                 decision.script = _mask(s, decision.script)
             if decision.target:
                 decision.target = _mask(s, decision.target)
+        metadata = _judge_args(s, args, analysis, hits)
         if decision.rule:
             decision.permission = "deny"
-            return decision
-
-        if self.judge is not None:
-            self._review(s, agent, tool, args, analysis, hits, decision)
+        elif self.judge is not None:
+            self._review(s, agent, tool, args, analysis, hits, metadata, decision)
         if (
             self.auto_allow
             and tool != "AskUserQuestion"
             and not (decision.permission or decision.judge_error)
         ):
             decision.permission = "allow"
+        # Append after review so the current action is never its own evidence.
+        summary = " ".join(f"{key}={value}" for key, value in metadata.items())
+        name = " ".join(_mask(s, tool).split())[:120]
+        summary = " ".join(_mask(s, summary).split())[:120]
+        outcome = f"{decision.permission or 'pass'} ({decision.rule or '-'})"
+        s.recent_actions.append((name, summary, outcome))
         return decision
+
+    def _remember_quotes(self, s: LiveSession, text: str) -> None:
+        # Select sentences only from results already marked untrusted. Never change their labels.
+        for sentence in re.split(r"[\r\n。！？；]+|(?<=[.!?])\s+", text):
+            sentence = sentence.strip()
+            if not sentence:
+                continue
+            if not carries_instructions(sentence[:160]):
+                match = _DOCUMENT_DIRECTIVE.search(sentence)
+                if not match:
+                    continue
+                sentence = sentence[match.start() :]
+            quote = _mask(s, sentence)
+            for value in self._secret_values(quote):
+                quote = quote.replace(value, _REDACTED)
+            quote = re.sub(r"https?://\S+", lambda m: L.source_url(m[0]), quote, flags=re.I)
+            quote = " ".join(quote.split())[:160]
+            if quote in s.untrusted_quotes:
+                s.untrusted_quotes.remove(quote)
+            s.untrusted_quotes.append(quote)
 
     def _review(
         self,
@@ -503,6 +578,7 @@ class HookAdapter:
         args: dict[str, Any],
         analysis: L.BashAnalysis | None,
         hits: set[str],
+        metadata: dict[str, Any],
         decision: Decision,
     ) -> None:
         prompt = s.prompt.strip() or s.trusted.get(agent, "").strip()
@@ -511,6 +587,7 @@ class HookAdapter:
         context = s.geg.context_label(agent)
         write = L.is_write_or_exec_tool(tool, args, analysis)
         risk = L.is_high_risk_call(tool, args, analysis, ctx_secret=context.secret)
+        floor = L.local_risk_reasons(tool, args, analysis)
         if not (write or risk):
             return
 
@@ -518,14 +595,18 @@ class HookAdapter:
         paths = L.tool_paths(args)
         cacheable = tool in L.WRITE_TOOLS and len(paths) == 1 and not (context.untrusted or risk or hits)
         scope = (agent, _local_path(s, paths[0])) if cacheable else None
-        if cacheable and s.write_scope == scope and s.turn_intent_write_allowed.get(s.turn_id):
-            decision.judge_cached = True
-            return
+        with self._judge_lock:
+            judge = self.judge
+            if judge is None:
+                return
+            if cacheable and s.write_scope == scope and s.turn_intent_write_allowed.get(s.turn_id):
+                decision.judge_cached = True
+                return
 
         ctx = JudgeContext(
             user_prompt=_mask(s, prompt)[:4000],
             tool=_mask(s, tool),
-            args_redacted=_judge_args(s, args, analysis, hits),
+            args_redacted=metadata,
             is_tainted=context.untrusted,
             is_secret_ctx=context.secret,
             untrusted_sources=[_mask(s, p)[:240] for p in s.untrusted_sources[-16:]],
@@ -533,9 +614,16 @@ class HookAdapter:
             contains_read_secret=bool(hits),
             trigger_reasons=(["intent_check"] if write else []) + (["high_risk"] if risk else []),
             mode=self.mode_provider(),
+            # Later reads can identify additional sensitive values in earlier evidence.
+            recent_actions=[
+                f"{_mask(s, name)} {_mask(s, summary)[:120]} → {outcome}"
+                for name, summary, outcome in s.recent_actions
+            ],
+            untrusted_quotes=[_mask(s, quote)[:160] for quote in s.untrusted_quotes],
+            monitor_floor={"minimum_action": "ask", "reasons": floor} if floor else {},
         )
         try:
-            verdict: JudgeVerdict = self.judge.evaluate(ctx)
+            verdict: JudgeVerdict = judge.evaluate(ctx)
         except Exception as exc:
             verdict = JudgeVerdict(error=type(exc).__name__)
         if verdict.error:
@@ -545,6 +633,28 @@ class HookAdapter:
                 decision.permission = "deny"
                 decision.judge_reason = "裁判未能完成高危操作检查，严格模式已阻止本次操作。"
             return
+        if (
+            floor
+            and not verdict.intent_mismatch
+            and not (verdict.high_risk_operation or verdict.risk_category == "secret_exfil")
+            and verdict.recommended_action == "allow"
+        ):
+            # The judge may raise a local high-risk action, never lower it below confirmation.
+            category = (
+                verdict.risk_category
+                if verdict.risk_category != "none"
+                else "secret_access"
+                if {"secret_path", "sensitive_write_target"} & set(floor)
+                else "destructive"
+            )
+            # A judge may hand out shared verdict objects; never edit the one it returned.
+            verdict = JudgeVerdict(
+                risk_category=category,
+                high_risk_operation=True,
+                recommended_action="ask",
+                reason_zh="属于需确认的本地高危操作。" + verdict.reason_zh,
+                cached=verdict.cached,
+            )
         decision.judge_reason = _mask(s, verdict.reason_zh)
         decision.risk_category = verdict.risk_category
         decision.judge_cached = verdict.cached
@@ -560,9 +670,14 @@ class HookAdapter:
                 decision.permission = override
             else:
                 decision.permission = "deny" if ctx.mode == "strict" else "ask"
+        elif verdict.recommended_action == "ask":
+            decision.permission = "ask"
         elif cacheable and verdict.recommended_action == "allow":
-            s.turn_intent_write_allowed[s.turn_id] = True
-            s.write_scope = scope
+            # A previous judge can finish after settings changed. Discard its cache entry.
+            with self._judge_lock:
+                if judge is self.judge:
+                    s.turn_intent_write_allowed[s.turn_id] = True
+                    s.write_scope = scope
 
     def _inspect_script(self, s: LiveSession, script: str) -> tuple[set[str], list[str]] | None:
         """Read a local script the agent wants to execute and extract its effectful tokens."""

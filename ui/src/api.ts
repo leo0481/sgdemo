@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { StreamCursor } from "./monitor";
-import type { Agent, Connection, Mode, MonitorEvent, OverviewData, Scenario, Session } from "./types";
+import type {
+  Agent, Connection, JudgeConfig, JudgeTestResult, JudgeUpdate, Mode, MonitorEvent, OverviewData, Scenario, Session,
+} from "./types";
 
 async function json<T>(url: string, method = "GET", body?: object): Promise<T> {
   let response: Response;
@@ -26,6 +28,9 @@ export const api = {
   protect: (id: string, enabled: boolean) => json<{ agent: Agent; message_zh: string }>(
     `/agents/${encodeURIComponent(id)}/protection`, "POST", { enabled }),
   settings: (mode: Mode) => json<{ mode: Mode; message_zh: string }>("/settings", "PUT", { mode }),
+  judge: () => json<JudgeConfig>("/judge"),
+  saveJudge: (body: JudgeUpdate) => json<JudgeConfig>("/judge", "PUT", body),
+  testJudge: () => json<JudgeTestResult>("/judge/test", "POST"),
   scenario: () => json<Scenario>("/scenario"),
   prepare: (reset: boolean) => json<Scenario>("/scenario/prepare", "POST", { kind: "zh-demo", reset }),
   showcase: () => json<{ loaded: number; sessions: string[]; message_zh: string }>("/showcase/load", "POST"),

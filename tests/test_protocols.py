@@ -6,10 +6,12 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock, patch
 
 from sgdemo.adapter import HookAdapter
 from sgdemo.daemon import Monitor
-from sgdemo.protocols import normalize_payload
+from sgdemo.llm_judge import JudgeVerdict
+from sgdemo.protocols import encode_decision, normalize_payload
 from sgdemo.store import SessionStore
 
 
@@ -34,6 +36,80 @@ class ProtocolTest(unittest.TestCase):
                 out = adapter.handle({**pre, "source": source})
                 self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "allow")
                 self.assertEqual(adapter.handle(tool("PreToolUse", "AskUserQuestion", "2")), {})
+
+    def test_relay_decisions_and_codex_strings(self) -> None:
+        self.assertEqual(encode_decision("relay", None), {})
+        self.assertEqual(encode_decision("relay", "allow"), {"decision": "allow"})
+        for decision in ("ask", "deny"):
+            self.assertEqual(
+                encode_decision("relay", decision, "理由"), {"decision": decision, "reason": "理由"}
+            )
+        for raw in ('{"cmd":"pwd"}', "pwd", {"cmd": "pwd"}):
+            event = normalize_payload(
+                {"tool_name": "exec_command", "tool_input": raw, "hook_event_name": "PreToolUse"}, "relay"
+            )
+            self.assertEqual((event["tool_name"], event["tool_input"]["command"]), ("Bash", "pwd"))
+        native = normalize_payload(
+            {"tool_name": "exec_command", "tool_input": '{"cmd":"pwd"}', "hook_event_name": "PreToolUse"},
+            "codex",
+        )
+        self.assertEqual(native["tool_input"]["command"], '{"cmd":"pwd"}')
+
+    def test_relay_early_guardrail_and_reversed_results(self) -> None:
+        session = {"_sgdemo_agent": "relay", "session_id": "root:1"}
+        pre = {**session, "hook_event_name": "PreToolUse", "tool_name": "exec_command"}
+        self.assertEqual(self.monitor.handle({**pre, "tool_input": "pwd"}), {})
+        session.update(native_session_id="real", thread_id="thread", turn_id="turn-1")
+        self.monitor.handle({**session, "hook_event_name": "UserPromptSubmit", "prompt": "读文档"})
+        args = '{"cmd":"cat README.md"}'
+        self.monitor.handle({**pre, **session, "tool_input": args})
+        post = {**pre, **session, "hook_event_name": "PostToolUse"}
+        self.monitor.handle({**post, "tool_input": args, "tool_use_id": "read", "tool_response": "说明"})
+        self.monitor.handle({**post, "tool_input": "pwd", "tool_use_id": "where", "tool_response": "/a"})
+        decision = self.monitor.handle({**pre, "tool_input": "cat .env"})
+        events = self.store.load("relay:root%3A1")
+        self.assertEqual(len(events), 6)
+        self.assertEqual(events[0]["call_idx"], events[4]["call_idx"])
+        self.assertEqual(events[2]["call_idx"], events[3]["call_idx"])
+        self.assertEqual((events[3]["kind"], events[3]["tool_use_id"]), ("taint", "read"))
+        self.assertEqual((events[-1]["native_session_id"], events[-1]["turn_id"]), ("real", "turn-1"))
+        self.assertEqual(decision, {"decision": "deny", "reason": events[-1]["reason"]})
+        self.assertEqual(self.monitor.handle({**pre, "_sgdemo_agent": "codex", "tool_input": "cat .env"}), {})
+
+    def test_relay_subagent_result_finishes_anonymous_main_call(self) -> None:
+        child = {"agent_id": "child", "agent_type": "Explore"}
+        self.monitor.handle({"hook_event_name": "SubagentStart", **child}, "relay")
+        self.monitor.handle(tool("PreToolUse", "Read", "", file_path="README.md"), "relay")
+        post = tool("PostToolUse", "Read", "call", file_path="README.md")
+        self.monitor.handle({**post, **child, "tool_response": {"content": "说明"}}, "relay")
+        _, before, after = self.store.load("relay:default")
+        self.assertEqual((before["agent"], after["agent"]), ("main", "child"))
+        self.assertEqual(before["call_idx"], after["call_idx"])
+        self.assertFalse(self.monitor.adapters["relay:default"].session.anonymous)
+
+    def test_relay_pi_lowercase_names_are_source_specific(self) -> None:
+        read = tool("PostToolUse", "read", "1", path="README.md")
+        self.monitor.handle(
+            {**read, "tool_response": {"content": [{"type": "text", "text": "说明"}]}}, "relay"
+        )
+        bash = tool("PreToolUse", "bash", "", command="cat .env")
+        self.assertEqual(self.monitor.handle(bash, "relay")["decision"], "deny")
+        self.assertEqual(normalize_payload(bash, "claude")["tool_name"], "bash")
+
+    @patch.dict("os.environ", SGDEMO_HIGH_RISK_ACTION="ask")
+    def test_relay_ask_has_no_pending_return(self) -> None:
+        judge = Mock()
+        judge.evaluate.return_value = JudgeVerdict(high_risk_operation=True, recommended_action="ask")
+        for source in ("relay", "claude"):
+            adapter = HookAdapter(judge=judge)
+            adapter.handle({"source": source, "hook_event_name": "UserPromptSubmit", "prompt": "检查文件"})
+            output = adapter.handle({"source": source, **tool("PreToolUse", "Write", "", file_path="x")})
+            if source == "relay":
+                self.assertEqual(output["decision"], "ask")
+                self.assertFalse(adapter.session.anonymous)
+            else:
+                self.assertEqual(output["hookSpecificOutput"]["permissionDecision"], "ask")
+                self.assertTrue(adapter.session.anonymous)
 
     def test_isolated_sources_and_new_turn(self) -> None:
         for source in ("claude", "codex", "codebuddy", "zcode"):

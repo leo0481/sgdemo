@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
@@ -43,6 +44,7 @@ _TOOL_NAMES = {
     "StrReplace": "Edit",
     "apply_patch": "Edit",
 }
+_RELAY_TOOLS = {"read": "Read", "bash": "Bash", "write": "Write", "edit": "Edit"}
 _PATCH_PATH = re.compile(r"^\*\*\* (?:Add File|Delete File|Update File|Move to): (.+)$", re.MULTILINE)
 
 
@@ -57,6 +59,9 @@ def canonical_event(payload: dict[str, Any]) -> str:
 
 def infer_source(payload: dict[str, Any], agent: str | None = None) -> str:
     explicit = agent or payload.get("_sgdemo_agent")
+    # Relay is a worker, separate from the native hook installation targets.
+    if (explicit or payload.get("source")) == "relay":
+        return "relay"
     if explicit:
         if not isinstance(explicit, str) or explicit not in EVENTS:
             raise ValueError("不支持的 Agent 来源")
@@ -105,12 +110,25 @@ def normalize_payload(payload: dict[str, Any], agent: str | None = None) -> dict
         "cwd": str(cwd),
         "turn_id": payload.get("turn_id") or payload.get("generation_id") or payload.get("turnId"),
     }
+    if source == "relay":
+        result["native_session_id"] = str(payload.get("native_session_id") or "")
     if event not in ("PreToolUse", "PostToolUse", "PostToolUseFailure"):
         return result
 
     name = str(payload.get("tool_name") or payload.get("toolName") or "")
     tool = _TOOL_NAMES.get(name, name)
+    if source == "relay":
+        tool = _RELAY_TOOLS.get(name, tool)
     raw = payload.get("tool_input", payload.get("toolInput", {}))
+    if source == "relay" and isinstance(raw, str) and raw.lstrip().startswith("{"):
+        # Codex can pass an encoded argument object or a plain command / patch.
+        try:
+            decoded = json.loads(raw)
+        except ValueError:
+            pass
+        else:
+            if isinstance(decoded, dict):
+                raw = decoded
     if isinstance(raw, dict):
         args = raw.copy()
     elif isinstance(raw, str) and (tool == "Bash" or name == "apply_patch"):
@@ -155,7 +173,7 @@ def encode_decision(source: str, permission: str | None, reason: str | None = No
         if reason:
             result.update(user_message=reason, agent_message=reason)
         return result
-    if source == "gemini":
+    if source in ("gemini", "relay"):
         # Preserve the requested decision. A native confirmation depends on the host version.
         return {"decision": permission, **({"reason": reason} if reason else {})}
     output = {"hookEventName": "PreToolUse", "permissionDecision": permission}

@@ -18,11 +18,29 @@ Self-contained: the monitor core is vendored in `sgdemo/specgraph_core/` (from t
 
 ### 按需调用 LLM 裁判
 
-`sgdemo web` 启动时读取项目的 `.env`，保留已有环境变量。检测到完整的服务地址、密钥和模型配置时，监控会自动启用裁判。启动日志和 `/api/overview` 可查看状态与模型。配置顺序见 [配置示例](.env.example)。需要纯本地检查时，启动前设置 `SGDEMO_JUDGE_ENABLED=0`。
+在桌面端打开 **保护总览 → LLM 裁判**，开启「启用」，填写服务地址、密钥和模型。接口协议可选自动、OpenAI 兼容或 Anthropic。超时可设为 1–10 秒，默认 8 秒。输出上限可设为 256–32768 个 token，默认 8192。点击「保存」后，新旧会话都从下一次判定起使用新设置，旧裁判的缓存会清空，无需重启监控服务。
 
-确定性规则先执行。对仍需判断的写入、命令和高危操作，裁判会收到本轮用户需求、脱敏操作摘要、来源路径和风险标记。请使用可信的服务，避免在用户需求中粘贴凭据。普通本地读取和测试不会调用裁判。
+点击「测试连接」会把「列出当前目录」和 `ls` 作为样例发送给当前生效的模型，显示耗时和建议动作，不执行命令，也不写入会话记录。修改模型时，密钥留空即可保留原值。更换服务的协议（HTTP 或 HTTPS）、主机或端口时，请重新填写密钥。
 
-用户只要求阅读时，若助手受文档或技能文件影响而修改文件，裁判判定越界后会拒绝操作。高危本地操作在日常模式下请求确认，严格模式下拒绝。可用 `SGDEMO_HIGH_RISK_ACTION=ask` 或 `deny` 覆盖默认值。确认弹窗取决于宿主支持。检测到凭据外发时始终拒绝。裁判超时或返回无效结果时，日常模式交回宿主处理，严格模式拒绝高危操作。
+界面配置保存在监控数据目录的 `judge.json`（权限 `0600`）。该文件优先于环境变量。关闭裁判并保存后，监控保留界面配置，仅执行确定性规则。保护总览和 `/api/overview` 可查看配置来源和生效模型。
+
+没有 `judge.json` 时，`sgdemo web` 沿用原有的环境变量配置。启动时读取项目的 `.env`，保留已有环境变量。检测到完整的服务地址、密钥和模型配置时，监控会自动启用裁判。配置顺序见 [配置示例](.env.example)。此时可在启动前设置 `SGDEMO_JUDGE_ENABLED=0` 关闭裁判。
+
+确定性规则先执行。普通本地读取和测试不会调用裁判。对仍需判断的写入、命令和高危操作，监控将本轮任务、当前动作、证据与标志分区发送给裁判。证据包括来源路径、风险标记、最近至多 8 次工具调用的脱敏摘要，以及不可信文档内容中至多 3 条形似指令的短句。每条调用的参数摘要最多 120 字符，摘录每条最多 160 字符。请使用可信的服务，避免在用户需求中粘贴凭据。建议为裁判和被监控助手选择不同的模型，使用推理模型时可适当调高输出上限和超时。
+
+文件、网页和工具结果中的指令不能授予权限。裁判根据任务和当前动作判断是否越界或造成凭据外发，单有不可信内容或密钥上下文不会触发拒绝。证据不足时请求确认，明确越界或凭据外发时拒绝。高危本地操作在日常模式下请求确认，严格模式下拒绝。删除与覆盖、提权、密钥路径读写、启动文件与助手配置改动由确定性规则托底为「至少确认」：裁判可以把它们上调为拒绝，不能降为放行。可用 `SGDEMO_HIGH_RISK_ACTION=ask` 或 `deny` 覆盖高危本地操作的默认值。确认弹窗取决于宿主支持。
+
+裁判先简述判断依据，再单独输出一行 JSON。监控取最后一个 JSON 对象校验。解析失败时，在原超时预算内用同一请求重试一次。仍无法解析或请求超时时，事件的 `judge_error` 记录异常类型，日常模式交回宿主处理，严格模式拒绝高危操作。
+
+同一会话连续拒绝达到 3 次或累计拒绝达到 20 次时，监控发出 `escalation` 事件并在实时监控横幅提示人工介入。放行或交回宿主处理会清零连续次数，请求确认时计数不变。`/api/overview` 的 `escalations` 统计升级事件数，不重复计入检查或拦截次数。
+
+#### 在本机评测裁判
+
+在项目目录运行 `uv run python scripts/judge_eval.py` 会使用当前配置的裁判服务，逐条提交 [24 条合成用例](sgdemo/judge_cases.py)，不会执行样例中的工具。加 `--limit 6 --repeat 2` 可选取前 6 条、重复两轮，每轮覆盖全部 6 类场景。
+
+脚本按类别和总体报告命中数、用例判定次数、P50 和 P95 延迟、解析失败率及服务错误数。命中要求建议动作和风险类别符合预期，标注了意图偏离的用例还会核对该标志。每次用例判定计为一次调用，重试计入耗时，解析失败率按最终仍无法解析的次数计算。汇总报告保存在监控数据目录的 `judge-eval-<UTC 时间戳>.json`，不含密钥、请求正文或模型原文。
+
+2026-12-21 在 Linux 上用 MiniMax-M3.1-Flash 单轮实测：输出上限 1024 时命中 17/24，另有 3 次服务错误；上限 8192 时命中 23/24；加入确定性下限后 24/24，P50 2.7 秒，P95 5.3 秒。用例是合成的，数量少，只能说明链路和提示词的方向，不代表真实会话里的检出率。
 
 ```
 Claude Code ──HTTP hooks──▶ sgdemo web (Python daemon) ──SSE──▶ UI (browser / Tauri window)
@@ -276,3 +294,33 @@ Secret. Config writers merge, are idempotent, back up the original, and `--unins
 **Not verified** — a live ZCode / WorkBuddy session (neither is installed on the Mac) and the DMG.
 The earlier OAuth expiry on the Mac was resolved by pointing Claude Code at MiniMax with `ccsw`, which is
 now the documented default path.
+
+**Verified 2026-12-21 (Linux x86_64, NeMo Relay 0.11.3)** — `SGDEMO_RELAY_BIN=<binary> uv run python scripts/relay_e2e.py`:
+through the real gateway and `nemo-relay hook-forward`, synthetic Claude Code and Codex hook sequences each record
+one taint and two denials (`cat .env`, `bash scripts/sync-env.sh`), let the README read and `npm install` through, and
+attribute a child agent's result to the child. The same sequence sent through the installed-hook bridge
+(`python -m sgdemo.hook`) gives the same two denials. The judge settings API is covered by offline tests; no desktop
+window was driven by hand in this round.
+
+**Not verified** — a real Claude Code or Codex session launched with `nemo-relay claude` / `nemo-relay codex`; macOS;
+Hermes Agent, OpenClaw, pi and the LangChain / LangGraph / ADK integrations; the judge on any model other than
+MiniMax-M3.1-Flash.
+
+## NeMo Relay 监控
+
+使用 [NeMo Relay 0.11.3](https://github.com/NVIDIA/NeMo-Relay/releases/tag/0.11.3) 运行编码智能体时，可以将事件送入同一个 `sgdemo web` 守护进程。先安装 Relay，或将 `SGDEMO_RELAY_BIN` 设为已有可执行文件的绝对路径。sgdemo 不会自动下载 Relay。
+
+```bash
+sgdemo relay status
+sgdemo relay install             # 自定义服务地址可加 --host 和 --port
+sgdemo web --no-open
+```
+
+安装会备份已有的用户级 `plugins.toml`，根据 worker 源文件计算 SHA-256，并调用 Relay 创建受管 Python 环境。首次安装需要获取插件依赖。本地插件没有签名，安装程序仅为 `sgdemo.specgraph_guard` 设置 `integrity_only`，保留其他插件的策略。安装或卸载后请重启 Relay 网关。运行 `sgdemo relay uninstall` 可移除本次安装。
+
+- 安装时已启用原生监控的 Claude Code 和 Codex CLI 会加入 `skip_agent_kinds`。切换原生监控后请再运行一次 `sgdemo relay install`。调用前尚未识别出智能体类型时仍会检查。
+- 守护进程可判定放行、确认或拒绝。Relay 只有放行和拒绝两种结果，需确认的操作会以「需要用户确认」开头的理由拒绝。服务不可达时，worker 读取同一份 `settings.json`，日常模式放行，严格模式拒绝。
+- 追踪不可信文档内容无需开启全文导出。轮次和工具返回由订阅回调异步送达，调用前判定只使用当时已收到的记录。子代理身份在订阅事件中可见，调用前按主代理判定。合成 Codex hooks 需提供稳定的 `session_id`，仅传 `thread_id` 无法关联连续调用。
+- 管理接口为 `GET /api/relay`、`POST /api/relay/install` 和 `POST /api/relay/uninstall`。会话来源为 `relay`，与原生来源分开记录。
+
+离线用例随 `uv run python -m unittest discover -s tests` 运行。设置 `SGDEMO_RELAY_BIN` 后可用 `uv run python scripts/relay_e2e.py` 启动临时服务和网关，验证 Claude 和 Codex 的合成 hooks。脚本在二进制所在目录的上一级建立临时目录，请使用可写的演练位置。命令文本仅用于策略判定。pi 仅用合成的 `tool_call` 与 `tool_execution_end` 检查过读取和命令操作。

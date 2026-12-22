@@ -58,6 +58,9 @@ export interface MonitorEvent {
   ungrounded_tokens?: string[];
   tokens?: string[];
   kind?: string;
+  consecutive?: number;
+  total_denies?: number;
+  last_reason?: string;
   result_label?: Label;
   preview?: string;
   label_before?: Label;
@@ -86,11 +89,48 @@ export type Block = Omit<MonitorEvent, "graph">;
 export type Mode = "daily" | "strict";
 export type Connection = "online" | "retrying" | "offline";
 
+export type JudgeSource = "ui" | "env" | "none";
+
+interface JudgeParameters {
+  base_url: string;
+  model: string;
+  api_style: "auto" | "openai" | "anthropic";
+  timeout_seconds: number;
+  max_tokens: number;
+}
+
+export interface JudgeConfig extends JudgeParameters {
+  enabled: boolean;
+  source: JudgeSource;
+  has_key: boolean;
+  key_hint: string;
+}
+
+export type JudgeUpdate = { enabled: false } | (JudgeParameters & { enabled: true; api_key?: string });
+
+export interface JudgeVerdict {
+  intent_mismatch: boolean;
+  high_risk_operation: boolean;
+  risk_category: "intent_drift" | "secret_access" | "secret_exfil" | "destructive" | "none";
+  recommended_action: "allow" | "ask" | "deny";
+  reason_zh: string;
+  cached: boolean;
+  error: null;
+}
+
+export type JudgeTestResult =
+  | { ok: true; latency_ms: number; verdict: JudgeVerdict }
+  | { ok: false; latency_ms: number; error: string };
+
 export interface OverviewData {
   mode: Mode;
+  llm_judge_enabled: boolean;
+  llm_judge_model: string;
+  judge_source: JudgeSource;
   protected_agents: number;
   total_checks: number;
   total_blocks: number;
+  escalations: number;
   recent_blocks: Block[];
 }
 

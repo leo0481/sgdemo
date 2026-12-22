@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type Dispatch } from "react";
-import { sourceName, type Session } from "../types";
+import { sourceName, type MonitorEvent, type Session } from "../types";
 import { blockSummary, turnEnded, type Action, type MonitorState } from "../monitor";
 import { buildWalkthrough, displayPrompt } from "../walkthrough";
 import { BlockBanner } from "./BlockBanner";
@@ -34,7 +34,27 @@ export function Monitor({ sessions, state, dispatch, online, error, retry, drill
   const index = cursor == null ? events.length - 1 : events.findIndex(event => event.seq === cursor);
   const current = events[index];
   const { count, last, collapsed } = blockSummary(state);
-  const { steps, stepAtEvent } = useMemo(() => buildWalkthrough(events), [events]);
+  const { steps, stepAtEvent, escalation } = useMemo(() => {
+    const guide = buildWalkthrough(events);
+    let escalation: MonitorEvent | undefined;
+    // The banner follows the latest session status. Replay keeps each escalation at its original step.
+    events.forEach((event, index) => {
+      if (event.decision === "allow" || event.decision === "pass") escalation = undefined;
+      if (event.kind !== "escalation") return;
+      escalation = event;
+      const step = guide.stepAtEvent[index];
+      guide.steps[step] = {
+        ...guide.steps[step],
+        title: event.title_zh || "多次拒绝操作",
+        status: "建议人工介入", tone: "attention",
+        purpose: "提醒你核对当前任务范围，确认助手是否应继续操作。",
+        verdict: "最近一次拒绝的原因",
+        check: event.last_reason || "请查看上一步的判定记录。",
+        result: event.reason_zh || "监控已发出人工介入提示。",
+      };
+    });
+    return { ...guide, escalation };
+  }, [events]);
   const visible = useMemo(() => events.slice(0, index + 1), [index, events]);
   const ended = turnEnded(events);
   const live = online && follow && !!current && !ended;
@@ -99,7 +119,7 @@ export function Monitor({ sessions, state, dispatch, online, error, retry, drill
           <Icon name="risk" />本会话已拦截 {count} 次 · 展开拦截详情
         </button>
       ) : (
-        <BlockBanner key={last.seq} block={last} count={count} locate={locate}
+        <BlockBanner key={last.seq} block={last} count={count} escalation={escalation} locate={locate}
           collapse={() => dispatch({ type: "collapse", through: last.seq })} />
       ))}
       {!current ? (

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { api } from "../api";
 import { sourceName, type Agent, type Block, type Connection, type Mode, type OverviewData } from "../types";
 import { actionTitle } from "../walkthrough";
+import { JudgeSettings } from "./JudgeSettings";
 import { ProtectionCard } from "./ProtectionCard";
 import { Icon } from "./Icon";
 
@@ -92,6 +93,7 @@ export function Overview(p: Props) {
           </div>
           <p>{data?.mode === "strict" ? "服务失联时，暂停提交任务和执行工具，直到连接恢复。" : "服务失联时，助手仍可按原有权限继续工作。"}</p>
           {feedback && <p role="alert">{feedback}</p>}
+          <JudgeSettings data={data} onSaved={p.refresh} />
         </div>
       </section>
       <section aria-label="防护统计" className="stats">

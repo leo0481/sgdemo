@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -36,6 +37,50 @@ class DaemonTest(unittest.TestCase):
 
     def test_health(self) -> None:
         self.assertTrue(self.c.get("/api/health").json()["ok"])
+
+    def test_escalation_is_a_separate_event_and_counters_resume(self) -> None:
+        self.enterContext(patch("sgdemo.daemon.agents.detect", return_value={}))
+        read = {
+            "session_id": "one",
+            "tool_name": "Read",
+            "hook_event_name": "PostToolUse",
+            "tool_input": {"file_path": "README.md"},
+            "tool_response": "项目说明",
+        }
+        write = {
+            "session_id": "one",
+            "tool_name": "Write",
+            "hook_event_name": "PreToolUse",
+            "tool_input": {"file_path": ".env"},
+        }
+        self.hook(read)
+        self.hook(write)
+        self.hook(write)
+        self.hook({**read, "session_id": "two"})
+        self.hook({**write, "session_id": "two"})
+        self.assertEqual(self.c.get("/api/overview").json()["escalations"], 0)
+        result = self.hook(write)
+        events = self.c.get("/api/sessions/one/events").json()
+        alert = events[-1]
+        self.assertEqual((alert["kind"], alert["consecutive"]), ("escalation", 3))
+        self.assertEqual(alert["last_reason"], result["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertEqual(alert["seq"], events[-2]["seq"] + 1)
+        self.assertNotIn("decision", alert)
+        summary = self.c.get("/api/overview").json()
+        self.assertEqual(summary["escalations"], 1)
+        self.assertEqual((summary["total_checks"], summary["total_blocks"]), (4, 4))
+        self.hook(write)
+        self.assertEqual(self.c.get("/api/overview").json()["escalations"], 1)
+        self.hook({**write, "tool_name": "Read", "tool_input": {"file_path": "main.py"}})
+        self.hook(write)
+        self.hook(write)
+        self.assertEqual(self.monitor.store.load("one")[-1]["consecutive"], 2)
+        app, _ = create_app(runs_dir=self.runs)
+        with TestClient(app, backend_options={"use_uvloop": sys.platform != "win32"}) as client:
+            self.assertEqual(client.get("/api/overview").json()["escalations"], 1)
+            client.post("/hooks", json=read).raise_for_status()
+            client.post("/hooks", json=write).raise_for_status()
+            self.assertEqual(client.get("/api/overview").json()["escalations"], 2)
 
     def test_hook_flow_records_session_and_persists(self) -> None:
         sid = "s-test"

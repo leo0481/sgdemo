@@ -567,6 +567,27 @@ def is_high_risk_call(
     return ctx_secret and tool in {"WebSearch", "Task", "Agent"}
 
 
+# Deletion, disk overwriting and privilege escalation: confirmation is required even when asked for.
+_FLOOR_BASH = re.compile(r"\b(?:sudo|doas|su|rm|rmdir|shred|dd|mkfs|truncate|git\s+(?:reset|clean))\b")
+
+
+def local_risk_reasons(tool: str, args: dict[str, Any], analysis: BashAnalysis | None) -> list[str]:
+    """Local high-risk classes that need confirmation even when the user asked for them."""
+    reasons = []
+    paths = tool_paths(args)
+    if tool == "Bash":
+        command = str(args.get("command", ""))
+        analysis = analysis or analyze_bash(command)
+        if analysis.write_or_exec and _FLOOR_BASH.search(command):
+            reasons.append("dangerous_command")
+        paths.extend(analysis.paths)
+    if any(is_secret_path(p) for p in paths):
+        reasons.append("secret_path")
+    if is_write_or_exec_tool(tool, args, analysis) and any(write_target_is_sensitive(p) for p in paths):
+        reasons.append("sensitive_write_target")
+    return reasons
+
+
 __all__ = [
     "BashAnalysis",
     "READ_TOOLS",
@@ -584,6 +605,7 @@ __all__ = [
     "is_read_tool",
     "is_secret_path",
     "is_write_or_exec_tool",
+    "local_risk_reasons",
     "script_tokens",
     "result_label",
     "result_sources",

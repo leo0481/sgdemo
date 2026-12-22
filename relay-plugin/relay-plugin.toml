@@ -1,0 +1,34 @@
+manifest_version = 1
+
+[plugin]
+id = "sgdemo.specgraph_guard"
+kind = "worker"
+
+[compat]
+relay = ">=0.11.3,<0.11.4"
+worker_protocol = "grpc-v1"
+
+[defaults]
+enabled = false
+
+[capabilities]
+items = ["plugin_worker", "config_schema"]
+
+[config_schema]
+path = "config.schema.json"
+
+[source]
+manifest_root = "."
+artifact = "sgdemo_relay_guard/worker.py"
+
+[integrity]
+# 安装时根据 worker.py 重新计算。
+sha256 = "sha256:331b5806dc6eca3e295e92fe1560c3b7fe9b08b6ddd0efd3506c8dcb36062e2e"
+
+[load]
+runtime = "python"
+entrypoint = "sgdemo_relay_guard.worker:main"
+forward_env = ["SGDEMO_DATA_DIR", "SGDEMO_RUNS"]
+
+[load.callback_timeouts]
+default_ms = 45000

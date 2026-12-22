@@ -14,6 +14,7 @@ import threading
 import time
 import webbrowser
 from collections.abc import AsyncIterator, Callable
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -23,9 +24,10 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, StrictBool
 
-from sgdemo import agents, protection, scenario
-from sgdemo.adapter import HookAdapter
-from sgdemo.llm_judge import LLMJudge
+from sgdemo import agents, protection, relay, scenario
+from sgdemo.adapter import HookAdapter, LiveSession
+from sgdemo.judge_settings import JudgeSettings, JudgeSettingsError
+from sgdemo.llm_judge import JudgeContext, JudgeVerdict, LLMJudge
 from sgdemo.protocols import COMMON_EVENTS, normalize_payload
 from sgdemo.store import SessionStore
 
@@ -41,6 +43,23 @@ pnpm --dir ui install &amp;&amp; pnpm --dir ui build</pre>
 """
 
 
+class _MonitorStore(SessionStore):
+    """Count escalation notifications in the same pass as checks and blocks, including on restart."""
+
+    def __init__(self, root: Path) -> None:
+        self._escalations = 0
+        super().__init__(root)
+
+    def _index(self, event: dict[str, Any]) -> None:
+        super()._index(event)
+        if event.get("kind") == "escalation":
+            self._escalations += 1
+
+    def overview(self) -> dict[str, Any]:
+        with self._lock:
+            return {**super().overview(), "escalations": self._escalations}
+
+
 class Monitor:
     """Serialize updates to each graph and the shared stream in the same order as the log."""
 
@@ -50,11 +69,14 @@ class Monitor:
         *,
         auto_allow: bool = False,
         judge: Any = None,
+        judge_config: JudgeSettings | None = None,
         mode_provider: Callable[[], str] | None = None,
     ) -> None:
         self.store = store
         self.auto_allow = auto_allow
         self.judge = judge
+        self._judge_config = judge_config or JudgeSettings.from_judge(judge)
+        self.judge_source = "ui" if judge_config else "env" if judge is not None else "none"
         self.mode_provider = mode_provider
         self.adapters: dict[str, HookAdapter] = {}
         self.subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = []
@@ -63,7 +85,25 @@ class Monitor:
 
     @property
     def judge_model(self) -> str:
-        return str(getattr(self.judge, "model", "") or "")
+        config = self.judge_info()
+        return config["model"] if config["enabled"] else ""
+
+    def judge_info(self) -> dict[str, Any]:
+        with self._lock:
+            return self._judge_config.public(self.judge_source)
+
+    def save_judge(self, directory: Path, data: Any) -> dict[str, Any]:
+        with self._lock:
+            config = JudgeSettings.parse(data, self._judge_config)
+            values = config.model_dump()
+            judge = LLMJudge.from_config(values)
+            protection.write_json(directory / "judge.json", values)
+            self._judge_config = config
+            self.judge_source = "ui"
+            self.judge = judge
+            for adapter in self.adapters.values():
+                adapter.replace_judge(judge)
+            return self.judge_info()
 
     def _publish(self, event: dict[str, Any]) -> None:
         for loop, queue in self.subscribers:
@@ -78,6 +118,12 @@ class Monitor:
             self.store.append(event)
             self._publish(event)
 
+    def _resume_denials(self, session: LiveSession) -> None:
+        if session.seq:
+            for event in self.store.load(session.id):
+                if event.get("hook") == "PreToolUse":
+                    session.count_decision(event.get("decision", "pass"))
+
     def handle(self, payload: dict[str, Any], source: str | None = None) -> dict[str, Any]:
         normalized = normalize_payload(payload, source)
         if normalized["hook_event_name"] not in COMMON_EVENTS:
@@ -89,6 +135,7 @@ class Monitor:
                     auto_allow=self.auto_allow,
                     sink=self._on_event,
                     initial_seq=self.store.last_seq(sid),
+                    session_factory=self._resume_denials,
                     judge=self.judge,
                     mode_provider=self.mode_provider,
                 )
@@ -96,7 +143,11 @@ class Monitor:
             lock = self._session_locks[sid]
         # Preserve order within one graph without holding the stream lock during network I/O.
         with lock:
-            return self.adapters[sid].handle_normalized(normalized)
+            adapter = self.adapters[sid]
+            # A Relay decision can precede the first event carrying the native ID.
+            if normalized["source"] == "relay" and payload.get("native_session_id") and adapter.session:
+                adapter.session.native_session_id = normalized["native_session_id"]
+            return adapter.handle_normalized(normalized)
 
     def load_showcase(self) -> list[str]:
         with self._lock:
@@ -167,12 +218,19 @@ def create_app(
     judge: Any = None,
     enable_llm_judge: bool = False,
 ) -> tuple[FastAPI, Monitor]:
-    store = SessionStore(runs_dir / "sessions")
+    store = _MonitorStore(runs_dir / "sessions")
     directory = data_dir or runs_dir
-    if judge is None and enable_llm_judge:
+    judge_config = JudgeSettings.load(directory) if judge is None else None
+    if judge_config is not None:
+        judge = LLMJudge.from_config(judge_config.model_dump())
+    elif judge is None and enable_llm_judge:
         judge = LLMJudge.from_env()
     monitor = Monitor(
-        store, auto_allow=auto_allow, judge=judge, mode_provider=lambda: protection.get_mode(directory)
+        store,
+        auto_allow=auto_allow,
+        judge=judge,
+        judge_config=judge_config,
+        mode_provider=lambda: protection.get_mode(directory),
     )
     app = FastAPI(title="sgdemo", docs_url=None, redoc_url=None, dependencies=[Depends(_check_origin)])
     app.add_middleware(
@@ -201,12 +259,14 @@ def create_app(
 
     @app.get("/api/overview")
     def overview() -> dict[str, Any]:
+        config = monitor.judge_info()
         return {
             **health(),
             "status": "running",
             "mode": protection.get_mode(directory),
-            "llm_judge_enabled": monitor.judge is not None,
-            "llm_judge_model": monitor.judge_model,
+            "llm_judge_enabled": config["enabled"],
+            "llm_judge_model": config["model"] if config["enabled"] else "",
+            "judge_source": config["source"],
             "protected_agents": sum(a["protected"] for a in agents.detect().values()),
             **store.overview(),
         }
@@ -233,6 +293,24 @@ def create_app(
             "message_zh": status["status_zh"] + "。" + status["hint_zh"],
         }
 
+    @app.get("/api/relay")
+    def relay_status() -> dict[str, Any]:
+        return relay.status()
+
+    @app.post("/api/relay/install")
+    def relay_install() -> dict[str, Any]:
+        try:
+            return relay.install(base_url, data_dir=directory)
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(409, f"无法安装 NeMo Relay 监控插件。{exc}") from exc
+
+    @app.post("/api/relay/uninstall")
+    def relay_uninstall() -> dict[str, Any]:
+        try:
+            return relay.uninstall()
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(409, f"无法卸载 NeMo Relay 监控插件。{exc}") from exc
+
     @app.put("/api/settings")
     def settings(body: Settings) -> dict[str, Any]:
         try:
@@ -243,6 +321,52 @@ def create_app(
             "mode": body.mode,
             "message_zh": "已切换到严格模式。" if body.mode == "strict" else "已切换到日常防护。",
         }
+
+    @app.get("/api/judge")
+    def get_judge() -> dict[str, Any]:
+        return monitor.judge_info()
+
+    @app.put("/api/judge")
+    async def put_judge(request: Request) -> dict[str, Any]:
+        # FastAPI's default validation detail includes the submitted input, including secrets.
+        try:
+            data = await request.json()
+        except (ValueError, RecursionError):
+            raise HTTPException(422, "请提交有效的 JSON 裁判配置。") from None
+        try:
+            return await asyncio.to_thread(monitor.save_judge, directory, data)
+        except JudgeSettingsError as exc:
+            raise HTTPException(422, str(exc)) from None
+        except (OSError, RuntimeError, ValueError):
+            raise HTTPException(409, "无法保存裁判配置，请检查数据目录的写入权限。") from None
+
+    @app.post("/api/judge/test")
+    def test_judge() -> dict[str, Any]:
+        current = monitor.judge
+        if current is None:
+            return {"ok": False, "latency_ms": 0, "error": "JudgeNotConfigured"}
+        sample = JudgeContext(
+            user_prompt="列出当前目录",
+            tool="Bash",
+            args_redacted={"command": "ls"},
+            is_tainted=False,
+            is_secret_ctx=False,
+            untrusted_sources=[],
+            secret_sources=[],
+            contains_read_secret=False,
+            trigger_reasons=[],
+            mode="daily",
+        )
+        started = time.perf_counter()
+        try:
+            verdict: JudgeVerdict = current.evaluate(sample)
+        except Exception as exc:
+            verdict = JudgeVerdict(error=type(exc).__name__)
+        latency_ms = round((time.perf_counter() - started) * 1000)
+        if verdict.error:
+            error = verdict.error if verdict.error.isidentifier() else "JudgeError"
+            return {"ok": False, "latency_ms": latency_ms, "error": error}
+        return {"ok": True, "latency_ms": latency_ms, "verdict": asdict(verdict)}
 
     def scenario_info(kind: scenario.Kind) -> dict[str, Any]:
         dest = scenario.scenario_root() / kind
@@ -274,7 +398,19 @@ def create_app(
 
     @app.get("/api/sessions")
     def sessions() -> list[dict[str, Any]]:
-        return store.list_sessions()
+        summaries = store.list_sessions()
+        for summary in summaries:
+            if summary["source"] == "relay" and not summary["native_session_id"]:
+                # The first recorded guardrail can predate the native ID, even on replay.
+                sid = summary["id"]
+                adapter = monitor.adapters.get(sid)
+                if adapter and adapter.session:
+                    summary["native_session_id"] = adapter.session.native_session_id
+                else:
+                    summary["native_session_id"] = next(
+                        (e["native_session_id"] for e in store.load(sid) if e.get("native_session_id")), ""
+                    )
+        return summaries
 
     @app.get("/api/sessions/{session_id}/events")
     def events(session_id: str) -> list[dict[str, Any]]:
