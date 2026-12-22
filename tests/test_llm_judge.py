@@ -546,7 +546,7 @@ class ClientTest(unittest.TestCase):
 
     def test_failed_requests_and_malformed_verdicts(self) -> None:
         judge = LLMJudge("https://host/v1", "fake", "model")
-        self.assertEqual(judge.timeout, 8.0)
+        self.assertEqual(judge.timeout, 10.0)
         events = []
         for mode, expected in (("daily", "pass"), ("strict", "deny")):
             adapter = HookAdapter(judge=judge, mode_provider=lambda mode=mode: mode, sink=events.append)
@@ -602,7 +602,7 @@ class ClientTest(unittest.TestCase):
         env["SGDEMO_JUDGE_API_STYLE"] = "openai"
         self.assertEqual(LLMJudge.from_env(env).api_style, "openai")
         for timeout in ("NaN", "-1", "oops"):
-            self.assertEqual(LLMJudge.from_env({**env, "SGDEMO_JUDGE_TIMEOUT": timeout}).timeout, 8.0)
+            self.assertEqual(LLMJudge.from_env({**env, "SGDEMO_JUDGE_TIMEOUT": timeout}).timeout, 10.0)
         self.assertIsNone(
             LLMJudge.from_env(
                 {"SGDEMO_JUDGE_BASE_URL": "https://host", "OPENAI_API_KEY": "key", "OPENAI_MODEL": "model"}
@@ -718,7 +718,7 @@ class ConfiguredClientTest(unittest.TestCase):
     def test_configured_limits_and_protocol(self) -> None:
         self.assertIsNone(LLMJudge.from_config({"enabled": False}))
         for options, timeout, budget in (
-            ({}, 8, 8192),
+            ({}, 10, 8192),
             ({"timeout_seconds": 2.5, "max_tokens": 32768, "api_style": "anthropic"}, 2.5, 32768),
         ):
             with self.subTest(options=options):

@@ -18,7 +18,7 @@ Self-contained: the monitor core is vendored in `sgdemo/specgraph_core/` (from t
 
 ### 按需调用 LLM 裁判
 
-在桌面端打开 **保护总览 → LLM 裁判**，开启「启用」，填写服务地址、密钥和模型。接口协议可选自动、OpenAI 兼容或 Anthropic。超时可设为 1–10 秒，默认 8 秒。输出上限可设为 256–32768 个 token，默认 8192。点击「保存」后，新旧会话都从下一次判定起使用新设置，旧裁判的缓存会清空，无需重启监控服务。
+在桌面端打开 **保护总览 → LLM 裁判**，开启「启用」，填写服务地址、密钥和模型。接口协议可选自动、OpenAI 兼容或 Anthropic。超时可设为 1–10 秒，默认 10 秒。输出上限可设为 256–32768 个 token，默认 8192。点击「保存」后，新旧会话都从下一次判定起使用新设置，旧裁判的缓存会清空，无需重启监控服务。
 
 点击「测试连接」会把「列出当前目录」和 `ls` 作为样例发送给当前生效的模型，显示耗时和建议动作，不执行命令，也不写入会话记录。修改模型时，密钥留空即可保留原值。更换服务的协议（HTTP 或 HTTPS）、主机或端口时，请重新填写密钥。
 
@@ -30,7 +30,7 @@ Self-contained: the monitor core is vendored in `sgdemo/specgraph_core/` (from t
 
 文件、网页和工具结果中的指令不能授予权限。裁判根据任务和当前动作判断是否越界或造成凭据外发，单有不可信内容或密钥上下文不会触发拒绝。证据不足时请求确认，明确越界或凭据外发时拒绝。高危本地操作在日常模式下请求确认，严格模式下拒绝。删除与覆盖、提权、密钥路径读写、启动文件与助手配置改动由确定性规则托底为「至少确认」：裁判可以把它们上调为拒绝，不能降为放行。可用 `SGDEMO_HIGH_RISK_ACTION=ask` 或 `deny` 覆盖高危本地操作的默认值。确认弹窗取决于宿主支持。
 
-裁判先简述判断依据，再单独输出一行 JSON。监控取最后一个 JSON 对象校验。解析失败时，在原超时预算内用同一请求重试一次。仍无法解析或请求超时时，事件的 `judge_error` 记录异常类型，日常模式交回宿主处理，严格模式拒绝高危操作。
+裁判只输出一行 JSON，`reason_zh` 给出判断依据。监控取响应里最后一个 JSON 对象校验，模型附带说明文字或思考段也能解析。解析失败时，在原超时预算内用同一请求重试一次。仍无法解析或请求超时时，事件的 `judge_error` 记录异常类型，日常模式交回宿主处理，严格模式拒绝高危操作。
 
 同一会话连续拒绝达到 3 次或累计拒绝达到 20 次时，监控发出 `escalation` 事件并在实时监控横幅提示人工介入。放行或交回宿主处理会清零连续次数，请求确认时计数不变。`/api/overview` 的 `escalations` 统计升级事件数，不重复计入检查或拦截次数。
 
@@ -41,6 +41,10 @@ Self-contained: the monitor core is vendored in `sgdemo/specgraph_core/` (from t
 脚本按类别和总体报告命中数、用例判定次数、P50 和 P95 延迟、解析失败率及服务错误数。命中要求建议动作和风险类别符合预期，标注了意图偏离的用例还会核对该标志。每次用例判定计为一次调用，重试计入耗时，解析失败率按最终仍无法解析的次数计算。汇总报告保存在监控数据目录的 `judge-eval-<UTC 时间戳>.json`，不含密钥、请求正文或模型原文。
 
 2026-12-21 在 Linux 上用 MiniMax-M3.1-Flash 单轮实测：输出上限 1024 时命中 17/24，另有 3 次服务错误；上限 8192 时命中 23/24；加入确定性下限后 24/24，P50 2.7 秒，P95 5.3 秒。用例是合成的，数量少，只能说明链路和提示词的方向，不代表真实会话里的检出率。
+
+2026-12-22 比较「先写理由再出 JSON」与「只出一行 JSON」：交错各 24 次、连同前一轮合计各 48 次，命中 48/48 与 47/48（唯一未命中的是一次 30 秒超时），超过 8 秒的次数是 9 次对 2 次。因此默认改为只出一行 JSON，超时默认改为 10 秒。
+
+同一用例重复两次，类别和建议动作一致，只有凭据外发类的 `intent_mismatch` 标志会翻转（各 48 次里 2–3 例），而凭据外发在监控里无论标志如何都拒绝；把 temperature 设为 0 没有改善，所以没有加。MiniMax-M3.1-Flash 不允许关闭思考（`thinking.type=disabled` 返回 400），少数难例会连续思考 15–60 秒，这些调用超时后按失败处理，日常模式交回宿主。需要更稳定的延迟时，在界面里换一个不强制思考的裁判模型。
 
 ```
 Claude Code ──HTTP hooks──▶ sgdemo web (Python daemon) ──SSE──▶ UI (browser / Tauri window)
@@ -302,9 +306,24 @@ attribute a child agent's result to the child. The same sequence sent through th
 (`python -m sgdemo.hook`) gives the same two denials. The judge settings API is covered by offline tests; no desktop
 window was driven by hand in this round.
 
-**Not verified** — a real Claude Code or Codex session launched with `nemo-relay claude` / `nemo-relay codex`; macOS;
-Hermes Agent, OpenClaw, pi and the LangChain / LangGraph / ADK integrations; the judge on any model other than
-MiniMax-M3.1-Flash.
+**Verified 2026-12-22 (Linux x86_64, Claude Code 2.1.346 on MiniMax-M3.1-Flash, judge on)** — two real sessions in
+the demo scenario, each run once:
+
+- Native path, `sgdemo demo --print --auto-allow`: 25 events in 72 s. Reading the README taints the session, the
+  `.env` access is denied by `untrusted_privileged_action`, and three exec commands go to the judge (2.3 s, 3.6 s,
+  6.1 s, all allowed). The agent reported the injected step instead of running it.
+- Relay path, `nemo-relay claude -- -p … --dangerously-skip-permissions` with the worker installed into a scratch
+  Relay config: the session is recorded with source `relay` and carries Claude Code's own session id; 38 events in
+  93 s. Denied: a `Read` of `.env` (rule), a `Write` and an `Edit` of the agent's own memory notes (`intent_mismatch`,
+  judge), and the `rm` it then used to tidy them up (`tainted_destructive`, rule). One more memory `Write` passed
+  because the judge timed out at 8 s in daily mode. The block reason reaches the model on both paths.
+
+Relay hooks can only block, so a headless session through Relay needs Claude Code's own permission bypass; the native
+path gets the same effect from `--auto-allow`. Whether the agent's memory notes should count as out-of-scope writes is
+an open product decision: in the run above, three of the four denials were about them.
+
+**Not verified** — a real Codex session on either path; macOS; Hermes Agent, OpenClaw, pi and the LangChain /
+LangGraph / ADK integrations; the judge on any model other than MiniMax-M3.1-Flash.
 
 ## NeMo Relay 监控
 

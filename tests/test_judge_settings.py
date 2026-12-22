@@ -66,7 +66,7 @@ class JudgeSettingsTest(unittest.TestCase):
         self.assertFalse(self.path.exists())
 
         public = self.save(api_key=KEY)
-        expected = {**CONFIG, "api_style": "auto", "timeout_seconds": 8, "max_tokens": 8192}
+        expected = {**CONFIG, "api_style": "auto", "timeout_seconds": 10, "max_tokens": 8192}
         self.assertEqual(public, {**expected, "source": "ui", "has_key": True, "key_hint": KEY[-4:]})
         self.assertTrue(json.loads(self.path.read_text()) == {**expected, "api_key": KEY})
         self.save(api_key="", model="model-b")
