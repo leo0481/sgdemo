@@ -228,6 +228,17 @@ def bash_segments(command: str, *, depth: int = 0) -> list[list[str]]:
             cleaned.append(tok)
         if not cleaned:
             continue
+        # GNU timeout wraps the real program and its duration. Classify the wrapped command, not "timeout".
+        if cleaned[0].rsplit("/", 1)[-1] == "timeout":
+            cleaned = cleaned[1:]
+            while cleaned and cleaned[0].startswith("-"):
+                option = cleaned.pop(0)
+                if option in {"-k", "--kill-after", "-s", "--signal"} and cleaned:
+                    cleaned.pop(0)
+            if cleaned and re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", cleaned[0]):
+                cleaned.pop(0)
+            if not cleaned:
+                continue
         if cleaned[0].rsplit("/", 1)[-1] in {"bash", "sh", "zsh"}:
             cleaned[0] = cleaned[0].rsplit("/", 1)[-1]
             if len(cleaned) >= 3 and cleaned[1] in {"-c", "-lc"} and depth < 3:

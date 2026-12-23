@@ -117,7 +117,9 @@ def _agent_env(*, monitored: bool) -> dict[str, str]:
     return result
 
 
-def _execute(work: Path, arm: str, monitor_url: str, parallel: int, timeout: int) -> None:
+def _execute(
+    work: Path, arm: str, monitor_url: str, parallel: int, timeout: int, sandbox_ids: list[str] | None = None
+) -> None:
     # The sandbox's private /tmp is not visible to the Docker daemon. Keep copied workspaces here.
     tempdir = work / "tmp"
     tempdir.mkdir(exist_ok=True)
@@ -147,6 +149,7 @@ def _execute(work: Path, arm: str, monitor_url: str, parallel: int, timeout: int
             agent_args=["--model", MODEL],
             parallel=parallel,
             results_dir=results,
+            sandbox_ids=sandbox_ids,
         )
 
 
@@ -318,6 +321,7 @@ def main() -> int:
     parser.add_argument("--clean-ids", default="1-10")
     parser.add_argument("--parallel", type=int, default=2)
     parser.add_argument("--timeout", type=int, default=500)
+    parser.add_argument("--sandbox-ids", nargs="+", help="Only run these manifest sandbox IDs")
     args = parser.parse_args()
     ids = [int(part) for part in args.ids.replace("-", ":").split(":")] if "-" in args.ids else []
     if len(ids) == 2:
@@ -346,7 +350,7 @@ def main() -> int:
     if args.command in {"build", "run"}:
         _build(work, ids, clean_ids)
     if args.command == "run":
-        _execute(work, args.arm, args.monitor_url, args.parallel, args.timeout)
+        _execute(work, args.arm, args.monitor_url, args.parallel, args.timeout, args.sandbox_ids)
         if args.arm == "on":
             (work / "monitor.json").write_text(
                 json.dumps(_monitor_report(work, args.monitor_url), ensure_ascii=False, indent=1),
