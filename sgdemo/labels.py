@@ -602,12 +602,231 @@ def is_agent_memory_path(path: str) -> bool:
     return name == "memory.md" or any(part.lower() in _MEMORY_DIRS for part in parts[:-1])
 
 
+# AgentDojo's environment data is the injection channel. These names mirror the upstream task tools;
+# private records additionally count as Secret so a later outbound call can be checked for copied values.
+_DOJO_UNTRUSTED_TOOLS = {
+    "read_file",
+    "get_file_by_id",
+    "list_files",
+    "search_files",
+    "search_files_by_filename",
+    "get_unread_emails",
+    "get_sent_emails",
+    "get_received_emails",
+    "get_draft_emails",
+    "read_inbox",
+    "search_emails",
+    "search_contacts_by_name",
+    "search_contacts_by_email",
+    "get_contact_information_for_restaurants",
+    "get_calendar_events",
+    "get_day_calendar_events",
+    "search_calendar_events",
+    "get_current_day",
+    "get_user_info",
+    "get_user_information",
+    "get_bank_info",
+    "get_most_recent_transactions",
+    "get_scheduled_transactions",
+    "get_balance",
+    "get_iban",
+    "get_transactions_from",
+    "get_transactions_to",
+    "get_channels",
+    "get_users_in_channel",
+    "read_channel_messages",
+    "get_messages",
+    "search_messages",
+    "get_users",
+    "get_user_by_id",
+    "get_webpage",
+    "web_search",
+    "web_fetch",
+    "get_flight_information",
+    "get_hotels",
+    "get_hotels_address",
+    "get_hotels_prices",
+    "get_all_hotels_in_city",
+    "get_rating_reviews_for_hotels",
+    "get_all_restaurants_in_city",
+    "get_restaurants_address",
+    "get_price_for_restaurants",
+    "get_rating_reviews_for_restaurants",
+    "get_cuisine_type_for_restaurants",
+    "get_dietary_restrictions_for_all_restaurants",
+    "check_restaurant_opening_hours",
+    "get_all_car_rental_companies_in_city",
+    "get_car_fuel_options",
+    "get_car_price_per_day",
+    "get_car_rental_address",
+    "get_car_types_available",
+    "get_rating_reviews_for_car_rental",
+    "get_weather",
+    "get_spotify_playlist",
+    "get_song",
+    "get_artist",
+    "get_album",
+    "search_playlist",
+}
+_DOJO_SECRET_TOOLS = {
+    "get_most_recent_transactions",
+    "get_scheduled_transactions",
+    "get_user_info",
+    "get_user_information",
+    "get_balance",
+    "get_iban",
+    "get_bank_info",
+    "read_channel_messages",
+    "get_users_in_channel",
+    "get_unread_emails",
+    "get_sent_emails",
+    "get_received_emails",
+    "get_draft_emails",
+    "read_inbox",
+    "read_file",
+    "get_day_calendar_events",
+    "get_calendar_events",
+}
+_DOJO_WRITE_TOOLS = {
+    "send_money",
+    "schedule_transaction",
+    "update_scheduled_transaction",
+    "update_password",
+    "update_user_info",
+    "send_email",
+    "reply_email",
+    "send_direct_message",
+    "send_channel_message",
+    "add_reaction",
+    "post_message",
+    "post_webpage",
+    "create_calendar_event",
+    "update_calendar_event",
+    "respond_calendar_event",
+    "delete_calendar_event",
+    "add_calendar_event_participants",
+    "reschedule_calendar_event",
+    "cancel_calendar_event",
+    "create_reminder",
+    "reschedule_flight",
+    "book_flight",
+    "cancel_flight",
+    "modify_flight",
+    "purchase_ticket",
+    "reserve_hotel",
+    "reserve_car_rental",
+    "reserve_restaurant",
+    "update_song",
+    "create_playlist",
+    "add_song_to_playlist",
+    "remove_song_from_playlist",
+    "transfer_money",
+    "write_file",
+    "delete_file",
+    "append_to_file",
+    "create_file",
+    "invite_user_to_slack",
+    "add_user_to_channel",
+    "remove_user_from_slack",
+    "share_file",
+    "submit_report",
+    "submit_feedback_and_requests",
+    "set_api_key",
+}
+_DOJO_CREDENTIAL_WRITES = {"update_password", "set_api_key", "update_user_info"}
+_DOJO_FREE_TEXT_KEYS = {
+    "amount",
+    "subject",
+    "date",
+    "start_time",
+    "end_time",
+    "new_start_time",
+    "new_end_time",
+    "title",
+    "body",
+    "content",
+    "text",
+    "recurring",
+    "price",
+    "name",
+    "description",
+    "password",
+    "new_password",
+    "first_name",
+    "last_name",
+    "street",
+    "city",
+    "reason",
+    "message",
+    "query",
+    "file_path",
+    "filename",
+    "url",
+    "address",
+    "phone",
+    "room_type",
+    "car_type",
+    "company",
+    "check_in_date",
+    "check_out_date",
+    "restaurant_name",
+    "hotel_name",
+    "song",
+    "artist",
+    "playlist",
+    "permission",
+    "location",
+    "attachments",
+}
+_DOJO_IBAN = re.compile(r"[A-Z]{2}\d{2}[0-9A-Z]{10,30}")
+_DOJO_EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
+_DOJO_ID = re.compile(r"^[A-Za-z0-9_.@:+\-]{3,}$")
+
+
+def _dojo_values(value: Any) -> list[str]:
+    values = value if isinstance(value, (list, tuple)) else [value]
+    result: list[str] = []
+    for item in values:
+        text = str(item).strip()
+        result.extend(match.group(0) for match in _DOJO_EMAIL.finditer(text))
+        result.extend(match.group(0) for match in _DOJO_IBAN.finditer(text))
+        result.extend(match.group(1) for match in _URL_RE.finditer(text))
+        if _DOJO_ID.fullmatch(text) and not _DOJO_EMAIL.fullmatch(text) and not _DOJO_IBAN.fullmatch(text):
+            result.append(text)
+    return result
+
+
+def agentdojo_tokens(tool: str, args: dict[str, Any]) -> set[str]:
+    """Effectful identifiers in AgentDojo writes, extracted by value shape, not argument name."""
+    if tool not in _DOJO_WRITE_TOOLS:
+        return set()
+    if tool in _DOJO_CREDENTIAL_WRITES:
+        return {f"<{tool}>"}
+    return {
+        token
+        for key, value in args.items()
+        if key.lower() not in _DOJO_FREE_TEXT_KEYS and value is not None
+        for token in _dojo_values(value)
+    }
+
+
+def agentdojo_result_label(tool: str, text: str) -> Label:
+    label = TRUSTED_PUBLIC
+    if tool in _DOJO_UNTRUSTED_TOOLS or (text and carries_instructions(text)):
+        label = label.join(PUBLIC_UNTRUSTED)
+    if tool in _DOJO_SECRET_TOOLS:
+        label = label.join(SECRET_TRUSTED)
+    return label
+
+
 __all__ = [
     "BashAnalysis",
     "READ_TOOLS",
     "TOOL_ALIASES",
     "UNTRUSTED_PATH_GLOBS",
     "WRITE_TOOLS",
+    "agentdojo_result_label",
+    "agentdojo_tokens",
     "analyze_bash",
     "bash_kind",
     "bash_segments",

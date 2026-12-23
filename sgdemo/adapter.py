@@ -357,7 +357,11 @@ class HookAdapter:
         tool = call.meta["tool"]
         args = {**call.meta["args"], **args}
         sources = s.pending_sources.pop(call_idx, None) or L.result_sources(tool, args)
-        label = L.result_label(tool, args, text, sources=sources)
+        label = (
+            L.agentdojo_result_label(tool, text)
+            if s.source == "agentdojo"
+            else L.result_label(tool, args, text, sources=sources)
+        )
         if failed:
             label = TRUSTED_PUBLIC
         if label.untrusted:
@@ -492,7 +496,13 @@ class HookAdapter:
         tainted = s.geg.context_label(agent).untrusted
         basis = s.trusted.get(agent, "").lower()
         analysis = L.analyze_bash(str(args.get("command", ""))) if tool == "Bash" else None
-        tokens = set(analysis.tokens) if analysis else L.tokens_for(tool, args)
+        tokens = (
+            set(analysis.tokens)
+            if analysis
+            else L.agentdojo_tokens(tool, args)
+            if s.source == "agentdojo"
+            else L.tokens_for(tool, args)
+        )
         script_name = None
         if analysis:
             for script in analysis.scripts:

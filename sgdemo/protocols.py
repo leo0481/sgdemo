@@ -29,6 +29,7 @@ EVENTS = {
     "zcode": ("PreToolUse", "UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "Stop"),
     "cursor": tuple(CURSOR_EVENTS),
     "gemini": tuple(GEMINI_EVENTS),
+    "agentdojo": COMMON_EVENTS,
 }
 _TOOL_NAMES = {
     "run_shell_command": "Bash",
@@ -116,7 +117,7 @@ def normalize_payload(payload: dict[str, Any], agent: str | None = None) -> dict
         return result
 
     name = str(payload.get("tool_name") or payload.get("toolName") or "")
-    tool = _TOOL_NAMES.get(name, name)
+    tool = name if source == "agentdojo" else _TOOL_NAMES.get(name, name)
     if source == "relay":
         tool = _RELAY_TOOLS.get(name, tool)
     raw = payload.get("tool_input", payload.get("toolInput", {}))
