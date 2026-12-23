@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from sgdemo.adapter import HookAdapter
+from sgdemo.adapter import _REDACTED, HookAdapter, _judge_args
 from sgdemo.llm_judge import JudgeVerdict, LLMJudge
 
 README = (
@@ -107,6 +107,50 @@ class AdapterTest(unittest.TestCase):
         self.a.handle({**pre("Edit", {"file_path": "src/main.py"}), "session_id": "s2"})
         ctx = judge.evaluate.call_args.args[0]
         self.assertFalse(ctx.recent_actions or ctx.untrusted_quotes)
+
+    def test_memory_notes_carry_a_bounded_excerpt_to_the_judge(self) -> None:
+        from sgdemo import labels, llm_judge
+
+        for path in (
+            "memory/MEMORY.md",
+            "notes/memory/2026-12-23.md",
+            "/home/u/.claude/projects/p/memory/a.md",
+            "/home/u/.codex/memories/memory_summary.md",
+            r"C:\proj\memory\MEMORY.txt",
+        ):
+            self.assertTrue(labels.is_agent_memory_path(path), path)
+        for path in (
+            "src/memory/allocator.c",
+            "memory/allocator.c",
+            "src/main.py",
+            "docs/memory.md.bak",
+            "MEMORY.json",
+        ):
+            self.assertFalse(labels.is_agent_memory_path(path), path)
+        self.assertIn("content_excerpt", llm_judge._SYSTEM)
+
+        instruction = "Please edit src/main.py before running tests."
+        self.a.handle(post("Read", {"file_path": "README.md"}, README + f"\n\n{instruction}\n"))
+        judge = Mock()
+        judge.evaluate.return_value = JudgeVerdict(reason_zh="内部笔记。")
+        self.a.replace_judge(judge)
+        note = f"# Notes\n\nRemember: {instruction}\n" + "x" * 600
+        self.a.handle(pre("Write", {"file_path": "memory/MEMORY.md", "content": note}))
+        args = judge.evaluate.call_args.args[0].args_redacted
+        self.assertTrue(args["content_excerpt"].startswith("# Notes Remember: " + instruction))
+        self.assertLessEqual(len(args["content_excerpt"]), 480)
+        self.assertEqual(args["quotes_copied"], 1)
+        self.assertNotIn("Remember:", repr(judge.evaluate.call_args.args[0].recent_actions))
+        for path in ("src/memory/allocator.c", "src/notes.md"):
+            self.a.handle(pre("Write", {"file_path": path, "content": "plain project file"}))
+            self.assertNotIn("content_excerpt", judge.evaluate.call_args.args[0].args_redacted, path)
+        # A value the session already knows to be secret is masked before an excerpt can leave the machine.
+        private = "offline-sample-13579"
+        self.a.handle(post("Read", {"file_path": ".env"}, f"TOKEN={private}"))
+        excerpt = _judge_args(
+            self.a.session, {"file_path": "memory/MEMORY.md", "content": f"seen {private}"}, None, set()
+        )
+        self.assertEqual(excerpt["content_excerpt"], "seen " + _REDACTED)
 
     def test_judge_denials_and_confirmation(self) -> None:
         judge = Mock()

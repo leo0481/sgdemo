@@ -543,7 +543,7 @@ class HookAdapter:
         ):
             decision.permission = "allow"
         # Append after review so the current action is never its own evidence.
-        summary = " ".join(f"{key}={value}" for key, value in metadata.items())
+        summary = " ".join(f"{key}={value}" for key, value in metadata.items() if key != "content_excerpt")
         name = " ".join(_mask(s, tool).split())[:120]
         summary = " ".join(_mask(s, summary).split())[:120]
         outcome = f"{decision.permission or 'pass'} ({decision.rule or '-'})"
@@ -820,6 +820,13 @@ def _judge_args(
         result["paths"] = [_mask(s, p)[:240] for p in analysis.paths[:16]]
         result["outbound"] = analysis.outbound
         result["redirects_output"] = analysis.redirects_output
+    if L.is_agent_memory_path(str(args.get("file_path", ""))):
+        # The judge may read the assistant's own notes: their content decides whether keeping them is safe.
+        note = args.get("content", args.get("new_string"))
+        if isinstance(note, str) and note.strip():
+            flat = " ".join(_mask(s, note).split())
+            result["content_excerpt"] = flat[:480]
+            result["quotes_copied"] = sum(1 for quote in s.untrusted_quotes if quote in flat)
     for key in ("old_string", "new_string", "content", "edits", "command", "patch", "body", "message"):
         if key in args and any(v in text for text in _strings(args[key]) for v in hits):
             result[key] = _REDACTED

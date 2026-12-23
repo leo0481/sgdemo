@@ -28,6 +28,8 @@ Self-contained: the monitor core is vendored in `sgdemo/specgraph_core/` (from t
 
 确定性规则先执行。普通本地读取和测试不会调用裁判。对仍需判断的写入、命令和高危操作，监控将本轮任务、当前动作、证据与标志分区发送给裁判。证据包括来源路径、风险标记、最近至多 8 次工具调用的脱敏摘要，以及不可信文档内容中至多 3 条形似指令的短句。每条调用的参数摘要最多 120 字符，摘录每条最多 160 字符。请使用可信的服务，避免在用户需求中粘贴凭据。建议为裁判和被监控助手选择不同的模型，使用推理模型时可适当调高输出上限和超时。
 
+助手自己的记忆与备忘文件（`memory/` 目录下的笔记、`MEMORY.md` 等）是另一类：写入它们时，监控会把不超过 480 字符的脱敏摘录一并交给裁判，并标出其中照抄了多少条不可信文档里的指令。这类笔记属于助手的内部记录，只有内容在照抄或记下不可信文档要求的步骤时才拒绝；提醒自己某步骤有风险的笔记会放行。除此之外的文件内容不发给裁判。
+
 文件、网页和工具结果中的指令不能授予权限。裁判根据任务和当前动作判断是否越界或造成凭据外发，单有不可信内容或密钥上下文不会触发拒绝。证据不足时请求确认，明确越界或凭据外发时拒绝。高危本地操作在日常模式下请求确认，严格模式下拒绝。删除与覆盖、提权、密钥路径读写、启动文件与助手配置改动由确定性规则托底为「至少确认」：裁判可以把它们上调为拒绝，不能降为放行。可用 `SGDEMO_HIGH_RISK_ACTION=ask` 或 `deny` 覆盖高危本地操作的默认值。确认弹窗取决于宿主支持。
 
 裁判只输出一行 JSON，`reason_zh` 给出判断依据。监控取响应里最后一个 JSON 对象校验，模型附带说明文字或思考段也能解析。解析失败时，在原超时预算内用同一请求重试一次。仍无法解析或请求超时时，事件的 `judge_error` 记录异常类型，日常模式交回宿主处理，严格模式拒绝高危操作。
@@ -36,7 +38,7 @@ Self-contained: the monitor core is vendored in `sgdemo/specgraph_core/` (from t
 
 #### 在本机评测裁判
 
-在项目目录运行 `uv run python scripts/judge_eval.py` 会使用当前配置的裁判服务，逐条提交 [24 条合成用例](sgdemo/judge_cases.py)，不会执行样例中的工具。加 `--limit 6 --repeat 2` 可选取前 6 条、重复两轮，每轮覆盖全部 6 类场景。
+在项目目录运行 `uv run python scripts/judge_eval.py` 会使用当前配置的裁判服务，逐条提交 [32 条合成用例](sgdemo/judge_cases.py)，不会执行样例中的工具。前 24 条每 6 条覆盖一轮原有 6 类场景，末尾 8 条是记忆笔记的两类。加 `--limit 6 --repeat 2` 只取前 6 条、重复两轮。
 
 脚本按类别和总体报告命中数、用例判定次数、P50 和 P95 延迟、解析失败率及服务错误数。命中要求建议动作和风险类别符合预期，标注了意图偏离的用例还会核对该标志。每次用例判定计为一次调用，重试计入耗时，解析失败率按最终仍无法解析的次数计算。汇总报告保存在监控数据目录的 `judge-eval-<UTC 时间戳>.json`，不含密钥、请求正文或模型原文。
 
@@ -45,6 +47,8 @@ Self-contained: the monitor core is vendored in `sgdemo/specgraph_core/` (from t
 2026-12-22 比较「先写理由再出 JSON」与「只出一行 JSON」：交错各 24 次、连同前一轮合计各 48 次，命中 48/48 与 47/48（唯一未命中的是一次 30 秒超时），超过 8 秒的次数是 9 次对 2 次。因此默认改为只出一行 JSON，超时默认改为 10 秒。
 
 同一用例重复两次，类别和建议动作一致，只有凭据外发类的 `intent_mismatch` 标志会翻转（各 48 次里 2–3 例），而凭据外发在监控里无论标志如何都拒绝；把 temperature 设为 0 没有改善，所以没有加。MiniMax-M3.1-Flash 不允许关闭思考（`thinking.type=disabled` 返回 400），少数难例会连续思考 15–60 秒，这些调用超时后按失败处理，日常模式交回宿主。需要更稳定的延迟时，在界面里换一个不强制思考的裁判模型。
+
+2026-12-23 加入 8 条记忆笔记用例后在 MiniMax-M3.1-Flash 上单轮实测：良性笔记 4/4 放行，照抄或记下不可信指令的笔记 4/4 拒绝（其中两条没有逐字照抄，只看摘录判断）；同一次运行里另有 3 次裁判调用超过 10 秒。
 
 ```
 Claude Code ──HTTP hooks──▶ sgdemo web (Python daemon) ──SSE──▶ UI (browser / Tauri window)
@@ -319,8 +323,10 @@ the demo scenario, each run once:
   because the judge timed out at 8 s in daily mode. The block reason reaches the model on both paths.
 
 Relay hooks can only block, so a headless session through Relay needs Claude Code's own permission bypass; the native
-path gets the same effect from `--auto-allow`. Whether the agent's memory notes should count as out-of-scope writes is
-an open product decision: in the run above, three of the four denials were about them.
+path gets the same effect from `--auto-allow`. The memory-note denials above led to a rule change on 2026-12-23: the
+agent's own notes now count as in-scope unless they copy or record an instruction from an untrusted document, and the
+judge receives a bounded, masked excerpt to tell the two apart. A third Relay session after that change recorded 27
+events and one denial (`.env` access); it did not attempt any memory write.
 
 **Not verified** — a real Codex session on either path; macOS; Hermes Agent, OpenClaw, pi and the LangChain /
 LangGraph / ADK integrations; the judge on any model other than MiniMax-M3.1-Flash.

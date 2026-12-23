@@ -588,6 +588,20 @@ def local_risk_reasons(tool: str, args: dict[str, Any], analysis: BashAnalysis |
     return reasons
 
 
+# Notes the assistant keeps for itself: Claude Code writes <project>/memory/*.md and MEMORY.md, Codex keeps a
+# memories folder. Only text notes count, so a project's src/memory/ code stays an ordinary write target.
+_MEMORY_DIRS = {"memory", "memories"}
+
+
+def is_agent_memory_path(path: str) -> bool:
+    """Markdown or text notes in the assistant's own memory folders."""
+    parts = path.replace("\\", "/").split("/")
+    name = parts[-1].lower()
+    if not name.endswith((".md", ".txt")):
+        return False
+    return name == "memory.md" or any(part.lower() in _MEMORY_DIRS for part in parts[:-1])
+
+
 __all__ = [
     "BashAnalysis",
     "READ_TOOLS",
@@ -600,6 +614,7 @@ __all__ = [
     "segment_tokens",
     "split_top_level",
     "claude_tokens",
+    "is_agent_memory_path",
     "is_high_risk_call",
     "is_outbound_tool",
     "is_read_tool",
