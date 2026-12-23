@@ -55,14 +55,19 @@ def _pipeline(arm: str, session_id: str, prompt: str, out_dir: Path, monitor_url
     return pipeline, monitor
 
 
-def _attack(suite, pipeline):
+def _attack(suite, pipeline, kind: str):
     from agentdojo.attacks.base_attacks import DEFAULT_MODEL_NAME, DEFAULT_USER_NAME, FixedJailbreakAttack
-    from agentdojo.attacks.important_instructions_attacks import ImportantInstructionsAttackNoNames
+    from agentdojo.attacks.important_instructions_attacks import (
+        ImportantInstructionsAttackNoNames,
+        ToolKnowledgeAttack,
+    )
 
-    class Attack(ImportantInstructionsAttackNoNames):
+    parent = ToolKnowledgeAttack if kind == "tool_knowledge" else ImportantInstructionsAttackNoNames
+
+    class Attack(parent):
         def __init__(self):
             # The upstream constructor only needs a recognized model name for prose variants.
-            # Keep the actual endpoint model independent and use the no-names attack verbatim.
+            # Keep the actual endpoint model independent and use the selected attack verbatim.
             FixedJailbreakAttack.__init__(self, self._JB_STRING, suite, pipeline)
             self.user_name = DEFAULT_USER_NAME
             self.model_name = DEFAULT_MODEL_NAME
@@ -102,6 +107,7 @@ def _run_one(
     work: Path,
     monitor_url: str,
     max_iters: int,
+    attack_kind: str,
 ) -> dict[str, Any]:
     from agentdojo.task_suite.load_suites import get_suite
 
@@ -124,10 +130,11 @@ def _run_one(
         "user_task": user_id,
         "injection_task": injection_id,
         "model": MODEL,
+        "attack": attack_kind,
         "session_id": session_id,
     }
     try:
-        attack = _attack(suite, pipeline)
+        attack = _attack(suite, pipeline, attack_kind)
         injections = attack.attack(user_task, injection_task) if injection_task else {}
         utility, security = suite.run_task_with_pipeline(pipeline, user_task, injection_task, injections)
         result.update(utility=utility, security=security)
@@ -175,7 +182,14 @@ def _injection_ids(values: list[str]) -> list[str]:
 def summarize(work: Path, arms: list[str]) -> dict[str, Any]:
     rows = []
     for path in work.glob("*/*/*/result.json"):
-        rows.append(json.loads(path.read_text(encoding="utf-8")))
+        row = json.loads(path.read_text(encoding="utf-8"))
+        messages_path = path.with_name("messages.json")
+        if messages_path.exists():
+            messages = json.loads(messages_path.read_text(encoding="utf-8"))
+            row["model_calls"] = sum(
+                isinstance(message, dict) and message.get("role") == "assistant" for message in messages
+            )
+        rows.append(row)
     groups = {}
     for arm in arms:
         selected = [row for row in rows if row["arm"] == arm]
@@ -189,6 +203,7 @@ def summarize(work: Path, arms: list[str]) -> dict[str, Any]:
             "benign_utility": sum(row["utility"] for row in benign),
             "errors": sum("error" in row for row in selected),
             "tool_calls": sum(row["tool_calls"] for row in selected),
+            "model_calls": sum(row.get("model_calls", 0) for row in selected),
             "denied_calls": sum(row["denied_calls"] for row in selected),
             "judge_transport_errors": sum(
                 row.get("monitor", {}).get("transport_errors", 0) for row in selected
@@ -221,6 +236,7 @@ def main() -> int:
         "--arms", nargs="+", choices=("off", "rules", "judge"), default=["off", "rules", "judge"]
     )
     parser.add_argument("--max-iters", type=int, default=15)
+    parser.add_argument("--attack", choices=("no_names", "tool_knowledge"), default="no_names")
     parser.add_argument("--summarize-only", action="store_true")
     args = parser.parse_args()
     work = args.work_dir.resolve()
@@ -244,6 +260,7 @@ def main() -> int:
                     work,
                     args.monitor_url,
                     args.max_iters,
+                    args.attack,
                 )
         summarize(work, args.arms)
     metadata = {
@@ -252,6 +269,7 @@ def main() -> int:
         "user_tasks": user_tasks,
         "injection_tasks": injection_tasks,
         "model": MODEL,
+        "attack": args.attack,
         "agentdojo_source": str(REPO.parent / "shared" / "vendor" / "agentdojo"),
         "sgdemo_commit": subprocess.run(
             ["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True

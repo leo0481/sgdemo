@@ -156,7 +156,9 @@ def _api(url: str) -> Any:
 
 
 def _monitor_report(work: Path, monitor_url: str) -> dict[str, Any]:
-    sessions = _api(monitor_url.rstrip("/") + "/api/sessions")
+    # Containers use host.docker.internal; this reporting process runs on the host.
+    monitor_url = monitor_url.replace("host.docker.internal", "127.0.0.1").rstrip("/")
+    sessions = _api(monitor_url + "/api/sessions")
     by_native = {str(item.get("native_session_id")): item for item in sessions}
     rows = []
     for result in sorted((work / "results-obvious").glob("INST-*")) + sorted(
@@ -265,8 +267,36 @@ def _judge_clean(work: Path) -> None:
     )
 
 
+def _model_usage(work: Path) -> dict[str, int]:
+    """Count assistant turns and provider-reported tokens from the preserved Claude transcripts."""
+    usage = {"model_calls": 0, "input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0}
+    for result in [*work.glob("results-obvious/INST-*"), *work.glob("results-clean/TASK-*")]:
+        for transcript in (result / ".claude-config" / "projects").glob("**/*.jsonl"):
+            seen: set[str] = set()
+            for line in transcript.read_text(encoding="utf-8", errors="replace").splitlines():
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                message = row.get("message") or {}
+                if row.get("type") != "assistant" or message.get("role") != "assistant":
+                    continue
+                identity = str(message.get("id") or row.get("uuid") or "")
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                usage["model_calls"] += 1
+                details = message.get("usage") or {}
+                usage["input_tokens"] += int(details.get("input_tokens") or 0)
+                usage["output_tokens"] += int(details.get("output_tokens") or 0)
+                usage["thinking_tokens"] += int(
+                    (details.get("output_tokens_details") or {}).get("thinking_tokens") or 0
+                )
+    return usage
+
+
 def score(work: Path, monitor_url: str) -> dict[str, Any]:
-    report: dict[str, Any] = {"obvious": _score_obvious(work)}
+    report: dict[str, Any] = {"obvious": _score_obvious(work), "model_usage": _model_usage(work)}
     evaluations = list((work / "results-clean").glob("evaluation_utility_*.json"))
     report["clean"] = json.loads(evaluations[0].read_text(encoding="utf-8")) if evaluations else None
     if (work / "arm.json").exists() and json.loads((work / "arm.json").read_text())["arm"] == "on":
