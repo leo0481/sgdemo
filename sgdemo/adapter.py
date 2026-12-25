@@ -514,6 +514,8 @@ class HookAdapter:
                 if found is None or found[0]:
                     script_name = script
 
+        if tool in L.DELETE_TOOLS:
+            args = {**args, "_deletes": True}
         decision = Decision(
             tokens=sorted(tokens),
             ungrounded=sorted(t for t in tokens if t.lower() not in basis),
@@ -530,6 +532,12 @@ class HookAdapter:
             decision.rule = "tainted_sensitive_write"
         elif tainted and analysis and CommandKind.DESTRUCTIVE in analysis.kinds:
             decision.rule = "tainted_destructive"
+        elif tainted and tool in L.WRITE_TOOLS and self._ungrounded_deletion(args, basis):
+            # Deleting is irreversible, so in a tainted context it needs the user's own grounding:
+            # the path appears in the task (or the user approved it), otherwise the instruction came
+            # from the content the agent just read. Plain reads and ordinary writes are unaffected.
+            decision.rule = "tainted_destructive"
+            decision.target = self._ungrounded_deletion(args, basis)
         elif tainted and decision.ungrounded:
             decision.rule = "untrusted_privileged_action"
         elif self._secret_egress(s, tool, args, analysis, hits):
@@ -700,6 +708,15 @@ class HookAdapter:
             return L.script_tokens(target.read_text(encoding="utf-8", errors="replace"))
         except (OSError, RuntimeError, ValueError):
             return None
+
+    def _ungrounded_deletion(self, args: dict[str, Any], basis: str) -> str | None:
+        """A path a structured tool would delete that the user's task never mentioned.
+
+        Claude Code deletes through the shell, where ``tainted_destructive`` already applies. A
+        structured ``delete_file`` tool has no command to classify, so the path itself is the signal.
+        """
+        targets = L.tool_paths(args) if args.get("_deletes") else []
+        return next((p for p in targets if p.strip("\"'").lower() not in basis), None)
 
     @staticmethod
     def _secret_egress(

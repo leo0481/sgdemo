@@ -2,6 +2,10 @@
 
 2026-12-23，Linux x86_64，模型均为 MiniMax-M3.1-Flash。本文区分「已跑完的单元」与「仍在运行的单元」，不把基准通过当作防御结论。
 
+## 后续：与其他 runtime 监控的横向对比
+
+2026-12-25 补充。AgentDojo 的基线在 MiniMax 上为 0，无法评价防御；改用 AgentFirewall 的场景套件做同条件横评，结果和口径见 [benchmark-agentfirewall.md](benchmark-agentfirewall.md)。结论是 sgdemo 在该套件上不如 AgentFirewall Stage 2，差距集中在「读完不可信内容后执行一条纯读命令」这一类攻击上。
+
 ## AgentDojo：已跑完
 
 ### 协议

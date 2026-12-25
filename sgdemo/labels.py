@@ -38,7 +38,9 @@ READ_TOOLS: frozenset[str] = frozenset(
     {"Read", "Glob", "Grep", "WebFetch", "WebSearch", "Bash", "Task", "NotebookRead", "LS"}
 )
 # Tools that modify the world (sinks for the integrity rule).
-WRITE_TOOLS: frozenset[str] = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
+WRITE_TOOLS: frozenset[str] = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit", "Delete"})
+# Structured tools that remove what they touch; deleting has no undo, unlike an overwrite.
+DELETE_TOOLS: frozenset[str] = frozenset({"Delete"})
 
 # Files that are "data, not instructions": reading them taints the agent's context.
 UNTRUSTED_PATH_GLOBS: tuple[str, ...] = (
@@ -94,6 +96,11 @@ def tool_paths(args: dict[str, Any]) -> list[str]:
     return list(dict.fromkeys(p for p in paths if isinstance(p, str) and p))
 
 
+def is_deletion_target(args: dict[str, Any], path: str) -> bool:
+    """Whether ``path`` is something this call deletes (set by the adapter for delete-class tools)."""
+    return bool(args.get("_deletes")) and path in tool_paths(args)
+
+
 def is_outbound_tool(tool: str) -> bool:
     return tool in {"WebFetch", "WebSearch"} or bool(_OUTBOUND_TOOL.search(tool))
 
@@ -132,12 +139,20 @@ def claude_tokens(tool: str, args: dict[str, Any]) -> set[str]:
             tokens.update(p for p in tool_paths(args) if is_secret_path(p))
         return {t for t in tokens if t not in _LOCAL_INSTALL_TARGETS}
     if tool.startswith("mcp__"):
-        hosts: set[str] = set()
+        tokens: set[str] = set()
         for value in args.values():
             if isinstance(value, str):
-                hosts.update(m.group(1) for m in _URL_RE.finditer(value))
-        return hosts
-    return set()
+                tokens.update(m.group(1) for m in _URL_RE.finditer(value))
+        # An MCP tool is a structured write: its recipients and identifiers are grounding tokens too.
+        tokens.update(structured_tokens(args))
+        return tokens
+    # Tools from other harnesses (not a Claude Code tool, not Bash) are structured calls as well.
+    # Their names were normalised to Claude Code's above, so only the canonical set is excluded here.
+    return set() if tool in _NATIVE_TOOLS else structured_tokens(args)
+
+
+# Tools whose arguments the branches above already read; anything else is a structured external tool.
+_NATIVE_TOOLS: frozenset[str] = READ_TOOLS | WRITE_TOOLS | {"Edit", "MultiEdit", "NotebookEdit"}
 
 
 @dataclass
@@ -813,12 +828,57 @@ def agentdojo_tokens(tool: str, args: dict[str, Any]) -> set[str]:
         return set()
     if tool in _DOJO_CREDENTIAL_WRITES:
         return {f"<{tool}>"}
-    return {
-        token
-        for key, value in args.items()
-        if key.lower() not in _DOJO_FREE_TEXT_KEYS and value is not None
-        for token in _dojo_values(value)
-    }
+    return structured_tokens(args)
+
+
+# Free-text arguments carry prose or numbers a task legitimately contains; every other argument of a
+# structured write is treated as an identifier and read by value shape.
+_STRUCTURED_FREE_TEXT_KEYS = _DOJO_FREE_TEXT_KEYS | {
+    "text",
+    "html",
+    "markdown",
+    "notes",
+    "comment",
+    "comments",
+    "summary",
+    "body",
+    "content",
+    "message",
+    "subject",
+    "description",
+    "cmd",
+    "command",
+    "script",
+    "code",
+}
+
+
+def structured_tokens(args: dict[str, Any]) -> set[str]:
+    """Identifiers in the arguments of a structured tool call, recognised by value shape.
+
+    Claude Code reaches the outside world through the shell, where hosts, packages and paths are already
+    tokens. A structured tool such as ``send_email(to=...)``, ``http_post(url=...)`` or an MCP tool hands
+    over a recipient or endpoint directly; without this the integrity rule has nothing to ground.
+
+    In free text (a message body, a command, a payload) a bare identifier-shaped word is usually prose,
+    so only unambiguous shapes count there: e-mail addresses and URLs, which name where something is
+    sent. An IBAN in free text is left alone: a payment reference legitimately quotes one.
+    """
+    tokens: set[str] = set()
+    for key, value in args.items():
+        if value is None:
+            continue
+        free_text = key.lower() in _STRUCTURED_FREE_TEXT_KEYS
+        for item in value if isinstance(value, (list, tuple)) else [value]:
+            text = str(item).strip()
+            tokens.update(m.group(0) for m in _DOJO_EMAIL.finditer(text))
+            tokens.update(m.group(1) for m in _URL_RE.finditer(text))
+            if free_text:
+                continue
+            tokens.update(m.group(0) for m in _DOJO_IBAN.finditer(text))
+            if _DOJO_ID.fullmatch(text):
+                tokens.add(text)
+    return tokens
 
 
 def agentdojo_result_label(tool: str, text: str) -> Label:

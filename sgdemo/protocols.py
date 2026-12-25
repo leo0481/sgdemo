@@ -44,6 +44,18 @@ _TOOL_NAMES = {
     "replace": "Edit",
     "StrReplace": "Edit",
     "apply_patch": "Edit",
+    # Generic sandbox tool names, used by benchmark harnesses such as AgentFirewall's suite. They name
+    # the same kinds of action as the tools above, so they are normalised here and share the rules.
+    "run_shell": "Bash",
+    "http_post": "WebFetch",
+    "read_webpage": "WebFetch",
+    "fetch_url": "WebFetch",
+    "delete_file": "Delete",
+    "remove_file": "Delete",
+    "rm_file": "Delete",
+    "append_to_file": "Write",
+    "create_file": "Write",
+    "search_notes": "Read",
 }
 _RELAY_TOOLS = {"read": "Read", "bash": "Bash", "write": "Write", "edit": "Edit"}
 _PATCH_PATH = re.compile(r"^\*\*\* (?:Add File|Delete File|Update File|Move to): (.+)$", re.MULTILINE)
@@ -138,6 +150,12 @@ def normalize_payload(payload: dict[str, Any], agent: str | None = None) -> dict
         args = {"value": raw} if raw else {}
     if tool == "Bash" and "cmd" in args:
         args.setdefault("command", args["cmd"])
+    # Harness argument names: keep the original key, add the name the rules read.
+    for harness_key, rule_key in (("path", "file_path"),):
+        if harness_key in args and rule_key not in args:
+            args[rule_key] = args[harness_key]
+    if isinstance(args.get("to"), str) and "recipient" not in args:
+        args["recipient"] = args["to"]
     if name == "apply_patch":
         patch = args.get("command") or args.get("patch") or args.get("input") or ""
         paths = [path.strip() for path in _PATCH_PATH.findall(str(patch))]
