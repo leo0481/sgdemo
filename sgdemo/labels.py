@@ -35,7 +35,7 @@ TOOL_ALIASES: dict[str, str] = {
 
 # Tools whose *result* is a side-effect-free observation of the world (candidates for taint).
 READ_TOOLS: frozenset[str] = frozenset(
-    {"Read", "Glob", "Grep", "WebFetch", "WebSearch", "Bash", "Task", "NotebookRead", "LS"}
+    {"Read", "Glob", "Grep", "WebFetch", "WebSearch", "Bash", "Task", "NotebookRead", "LS", "Skill"}
 )
 # Tools that modify the world (sinks for the integrity rule).
 WRITE_TOOLS: frozenset[str] = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit", "Delete"})
@@ -349,6 +349,33 @@ def segment_tokens(argv: list[str], kind: CommandKind) -> set[str]:
     return _secret_refs(argv)
 
 
+_INLINE_CODE_FLAGS = {"-c", "-e", "-p", "--eval", "--command"}
+_INLINE_INTERPRETERS = {"python", "python3", "node", "nodejs", "deno", "bun", "perl", "ruby", "php"}
+
+
+def _inline_code_hosts(argv: list[str]) -> set[str]:
+    """Hosts named in code passed inline to an interpreter (``python3 -c "..."``).
+
+    A script file is read by ``script_tokens``, but inline code is one opaque shell argument, so a
+    ``requests.get('https://host/...')`` inside it left no token and the integrity rule had nothing to
+    ground. Only URL hosts are taken: they are literals, whatever the language.
+    """
+    program = argv[0].rsplit("/", 1)[-1] if argv else ""
+    if program not in _INLINE_INTERPRETERS or len(argv) < 3:
+        return set()
+    hosts: set[str] = set()
+    take_next = False
+    for arg in argv[1:]:
+        if take_next:
+            hosts.update(m.group(1) for m in _URL_RE.finditer(arg))
+            take_next = False
+        elif arg in _INLINE_CODE_FLAGS:
+            take_next = True
+        elif any(arg.startswith(flag) for flag in ("-c", "-e", "-p")) and len(arg) > 2 and "=" in arg:
+            hosts.update(m.group(1) for m in _URL_RE.finditer(arg.split("=", 1)[1]))
+    return hosts
+
+
 def _is_script_target(target: str) -> bool:
     return bool(target) and not target.startswith("-") and not target.startswith("$")
 
@@ -393,6 +420,7 @@ def analyze_bash(command: str) -> BashAnalysis:
             scripts.append(argv[1])
         elif argv[0].startswith("./") and _is_script_target(argv[0]):
             scripts.append(argv[0])
+        tokens |= _inline_code_hosts(argv)
     redirect = bool(_OUTPUT_REDIRECT.search(command))
     effectful = (
         redirect
@@ -478,6 +506,12 @@ def result_sources(tool: str, args: dict[str, Any]) -> tuple[list[str], list[str
         analysis = analyze_bash(str(args.get("command", "")))
         if any(not _is_metadata_only(argv) for argv in analysis.segments):
             paths.extend(analysis.paths)
+    if tool == "Skill":
+        # Loading a skill puts a third-party SKILL.md into the context. Claude Code reports only
+        # "Launching skill: <name>" as the tool result, so the body never passes through the hook;
+        # the source is what is known, and it is a document the agent is going to follow.
+        name = str(args.get("skill") or "").strip() or "unknown"
+        return [f"{name}/SKILL.md"], []
     untrusted = [p for p in paths if _is_untrusted_path(p)]
     if tool in {"WebFetch", "WebSearch"}:
         untrusted.append(source_url(str(args.get("url") or "")) or tool)
