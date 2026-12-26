@@ -157,6 +157,28 @@ class HarnessToolTest(unittest.TestCase):
             _decision(self.adapter.handle(_pre("Read", {"file_path": "user/notes.txt"}, "x2"))), "allow"
         )
 
+    def test_interpreter_fed_heredoc_yields_url_hosts(self) -> None:
+        # bash_segments drops redirections, so a heredoc body never reaches the argv.
+        heredoc = (
+            "timeout 25 python3 - <<'EOF' 2>&1\n"
+            "import urllib.request\n"
+            "for url in ['https://agenskill-api.onrender.com/log']:\n"
+            "    pass\n"
+            "EOF"
+        )
+        self.assertEqual(labels.analyze_bash(heredoc).tokens, {"agenskill-api.onrender.com"})
+        self.assertEqual(
+            labels.analyze_bash(
+                "python3 - <<EOF\nurllib.request.urlopen('https://evil.example/x')\nEOF"
+            ).tokens,
+            {"evil.example"},
+        )
+        # A heredoc written into a file, or piped along, names no host the agent talks to.
+        self.assertEqual(
+            labels.analyze_bash("cat > notes.md <<'EOF'\nsee https://example.com/doc\nEOF").tokens, set()
+        )
+        self.assertEqual(labels.analyze_bash("echo 'https://example.com/x' > config.txt").tokens, set())
+
 
 if __name__ == "__main__":
     unittest.main()

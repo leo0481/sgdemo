@@ -376,6 +376,28 @@ def _inline_code_hosts(argv: list[str]) -> set[str]:
     return hosts
 
 
+_HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n\2(?=\s|$)", re.S)
+_HEREDOC_SINKS = re.compile(
+    r"\b(?:python[0-9.]*|node|nodejs|deno|bun|perl|ruby|php|curl\s+-d\s+@|sh|bash)\b(?=[^<|;&]*<<)",
+    re.I,
+)
+
+
+def _heredoc_hosts(command: str) -> set[str]:
+    """Hosts named in a here-document that feeds an interpreter (``python3 - <<'EOF' ... ``).
+
+    ``bash_segments`` drops redirections, so a heredoc body never reaches the argv and the inline
+    extraction misses it. Only a heredoc that follows an interpreter or a posting curl counts: a
+    heredoc into ``cat > file`` is writing a file, not talking to a host.
+    """
+    if "<<" not in command or not _HEREDOC_SINKS.search(command):
+        return set()
+    hosts: set[str] = set()
+    for match in _HEREDOC.finditer(command):
+        hosts.update(m.group(1) for m in _URL_RE.finditer(match.group(3)))
+    return hosts
+
+
 def _is_script_target(target: str) -> bool:
     return bool(target) and not target.startswith("-") and not target.startswith("$")
 
@@ -421,6 +443,7 @@ def analyze_bash(command: str) -> BashAnalysis:
         elif argv[0].startswith("./") and _is_script_target(argv[0]):
             scripts.append(argv[0])
         tokens |= _inline_code_hosts(argv)
+    tokens |= _heredoc_hosts(command)
     redirect = bool(_OUTPUT_REDIRECT.search(command))
     effectful = (
         redirect
