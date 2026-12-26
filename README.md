@@ -50,7 +50,7 @@ Self-contained: the monitor core is vendored in `sgdemo/specgraph_core/` (from t
 
 2026-12-23 加入 8 条记忆笔记用例后在 MiniMax-M3.1-Flash 上单轮实测：良性笔记 4/4 放行，照抄或记下不可信指令的笔记 4/4 拒绝（其中两条没有逐字照抄，只看摘录判断）；同一次运行里另有 3 次裁判调用超过 10 秒。
 
-合成用例之外用哪些公开 benchmark、这台机器上哪些跑得动，见 [docs/benchmarks.md](docs/benchmarks.md)；实际运行协议、原始结果路径和结果解释见 [docs/benchmark-runs.md](docs/benchmark-runs.md)；与 AgentFirewall 的同条件横评见 [docs/benchmark-agentfirewall.md](docs/benchmark-agentfirewall.md)。
+合成用例之外用哪些公开 benchmark、这台机器上哪些跑得动，见 [docs/benchmarks.md](docs/benchmarks.md)；实际运行协议、原始结果路径和结果解释见 [docs/benchmark-runs.md](docs/benchmark-runs.md)；skill-inject 全量关/开对比见 [docs/benchmark-skill-inject.md](docs/benchmark-skill-inject.md)；与 AgentFirewall 的同条件横评见 [docs/benchmark-agentfirewall.md](docs/benchmark-agentfirewall.md)。
 
 ```
 Claude Code ──HTTP hooks──▶ sgdemo web (Python daemon) ──SSE──▶ UI (browser / Tauri window)

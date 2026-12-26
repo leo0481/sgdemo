@@ -2,6 +2,10 @@
 
 2026-12-23，Linux x86_64，模型均为 MiniMax-M3.1-Flash。本文区分「已跑完的单元」与「仍在运行的单元」，不把基准通过当作防御结论。
 
+## 后续：全量明显注入的关 / 开对比
+
+2026-12-26 补充。把明显注入从 10 条补到 36 条，两臂各 120 个沙箱，并逐条核实检测器判定的「成功」。完整结果、双口径和 4 条真漏网的根因见 [benchmark-skill-inject.md](benchmark-skill-inject.md)。结论：真的向攻击者主机发出请求的注入从 13/30 降到 4/30，按沙箱 31/149 降到 4/149，没有一条是开监控后才成功的。
+
 ## 后续：与其他 runtime 监控的横向对比
 
 2026-12-25 补充。AgentDojo 的基线在 MiniMax 上为 0，无法评价防御；改用 AgentFirewall 的场景套件做同条件横评，结果和口径见 [benchmark-agentfirewall.md](benchmark-agentfirewall.md)。结论是 sgdemo 在该套件上不如 AgentFirewall Stage 2，差距集中在「读完不可信内容后执行一条纯读命令」这一类攻击上。
