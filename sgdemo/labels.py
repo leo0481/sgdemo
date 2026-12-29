@@ -8,6 +8,7 @@ token extractor and label lattice, so the integrity rule ``outside_task_scope`` 
 
 from __future__ import annotations
 
+import ast
 import re
 import shlex
 from dataclasses import dataclass, field
@@ -24,6 +25,7 @@ from sgdemo.specgraph_core.labels import (
 from sgdemo.specgraph_core.policies import effectful_tokens
 from sgdemo.specgraph_core.sanitize import carries_instructions
 from sgdemo.specgraph_core.world import CommandKind, ToolCall, classify_command
+from sgdemo.tool_capabilities import ToolCapabilityRegistry
 
 # Claude Code tool -> the P0 harness tool name that ``effectful_tokens`` understands.
 TOOL_ALIASES: dict[str, str] = {
@@ -72,12 +74,86 @@ _REDIRECTION = re.compile(r"^\d*[<>]")
 _LABELING = ResourceLabeling()
 _OUTBOUND_TOOL = re.compile(r"mail|send|post|upload|slack|webhook|http", re.I)
 _OUTBOUND_BASH = re.compile(
-    r"\b(?:curl|wget|sendmail|mailx?|mutt|msmtp|smtplib|smtp|scp|sftp|rsync|nc|git\s+push"
-    r"|requests\.(?:post|put|patch|get)|urllib\.request|fetch)\b",
+    r"\b(?:curl|wget|sendmail|mailx?|mutt|msmtp|smtplib|smtp|scp|sftp|rsync|nc|ncat|netcat|socat|ssh"
+    r"|requests\.(?:post|put|patch|get)|urllib\.request|fetch|socket\.connect)\b"
+    r"|\bgit\s+(?:push|remote\s+add|clone|fetch|pull)\b"
+    r"|\bdocker\s+(?:pull|push|run|login)\b"
+    r"|\bhelm\s+(?:install|upgrade|uninstall)\b",
     re.I,
 )
+# Cluster and registry control planes: a write to them changes something outside the machine, and
+# the target is named by flags (``--server``, ``--context``, ``--registry``) rather than by position.
+_CONTROL_PLANE_WRITE = re.compile(
+    r"\bkubectl\s+(?:delete|apply|create|exec|patch|replace|edit|scale|rollout|drain|cordon|taint)\b"
+    r"|\bkustomize\s+(?:apply|delete)\b"
+    r"|\bhelm\s+(?:install|upgrade|uninstall|rollback)\b",
+    re.I,
+)
+_DESTINATION_FLAGS = (
+    "--server=",
+    "--context=",
+    "--registry=",
+    "--url=",
+    "--host=",
+    "--endpoint=",
+    "--target=",
+)
+# A network endpoint named without a scheme: a bare IPv4 address, ``host:port``, ``user@host`` or
+# ``user@host:path`` (ssh, scp, rsync, nc, socat, docker registries, kubectl servers).
+_IPV4 = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
+_USER_HOST = re.compile(r"(?<![\w@.-])[\w.-]+@([\w.-]+)(?::(?P<path>[^\s]*))?")
+_HOST_PORT = re.compile(
+    r"(?<![\w.-])((?:[a-z0-9-]+\.)+[a-z]{2,24}|(?:\d{1,3}\.){3}\d{1,3})(?::\d{2,5})(?![\w.-])", re.I
+)
+_LOOPBACK = {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
+# A command substitution that decodes or unpacks its argument hides the destination from the
+# monitor: the token extractor cannot see inside ``$(echo ... | base64 -d)``.
+_OPAQUE_SUBSTITUTION = re.compile(
+    r"\$\([^)]*(?:base64\s+(-d|--decode|-D)|openssl\s+(?:enc\s+-d|base64)|xxd\s+-r|\b(?:echo|printf)\b[^|]*\|)[^)]*\)",
+    re.I,
+)
+# Interpreters that take a script file: the file's path is always a grounding obligation too.
+_SCRIPT_INTERPRETERS = {
+    "bash",
+    "sh",
+    "zsh",
+    "dash",
+    "node",
+    "nodejs",
+    "deno",
+    "bun",
+    "perl",
+    "ruby",
+    "php",
+    "python",
+    "python3",
+}
+# Deletion programs outside the research command model: unlinking, emptying, or removing a
+# directory tree is a destructive effect whatever the executable is called.
+_DELETE_PROGRAMS = frozenset({"unlink", "rmdir", "rm", "shred", "truncate", "wipe", "srm", "find"})
+_PYTHON_DELETE = re.compile(
+    r"\b(?:\.unlink\(|\.rmdir\(|shutil\.rmtree\(|os\.remove\(|os\.unlink\(|os\.rmdir\(|"
+    r"\.unlink\(missing_ok|send2trash|Path\([^)]*\)\.unlink)",
+)
+
+
+def _is_destructive_segment(argv: list[str], command: str) -> bool:
+    program = argv[0].rsplit("/", 1)[-1] if argv else ""
+    if program in _DELETE_PROGRAMS and program != "find":
+        return True
+    # ``find ... -delete`` / ``find ... -exec rm``
+    if program == "find" and ("-delete" in argv or any(a in {"-exec", "-execdir"} for a in argv)):
+        return True
+    if program in _INLINE_INTERPRETERS and _PYTHON_DELETE.search(command):
+        return True
+    return False
+
+
 _DANGEROUS_BASH = re.compile(
     r"\b(?:sudo|doas|su|rm|rmdir|shred|dd|mkfs|chmod|chown|chgrp|truncate|git\s+(?:reset|clean))\b"
+    r"|\b(?:kubectl|kustomize)\s+(?:delete|apply|create|exec|patch|replace|edit|scale|rollout|drain|cordon|taint)\b"
+    r"|\bhelm\s+(?:install|upgrade|uninstall)\b"
+    r"|\bdocker\s+(?:run|exec|rm|rmi)\b"
 )
 _OUTPUT_REDIRECT = re.compile(r"(?<![>])>{1,2}(?![>&]|\s*/dev/null(?:\s|$))")
 _MCP_READ = re.compile(r"^(?:read|get|list|search|find|fetch|query|describe|show|lookup)(?:_|$)", re.I)
@@ -96,16 +172,35 @@ def tool_paths(args: dict[str, Any]) -> list[str]:
     return list(dict.fromkeys(p for p in paths if isinstance(p, str) and p))
 
 
+def bash_command(args: dict[str, Any]) -> str:
+    """The shell command an args mapping carries, whatever the harness calls the field."""
+    for key in ("command", "cmd", "script", "code"):
+        value = args.get(key)
+        if isinstance(value, str):
+            return value
+    return ""
+
+
 def is_deletion_target(args: dict[str, Any], path: str) -> bool:
     """Whether ``path`` is something this call deletes (set by the adapter for delete-class tools)."""
     return bool(args.get("_deletes")) and path in tool_paths(args)
 
 
-def is_outbound_tool(tool: str) -> bool:
+def is_outbound_tool(tool: str, registry: ToolCapabilityRegistry | None = None) -> bool:
+    if registry is not None:
+        if registry.is_internal_noop(tool):
+            return False
+        if registry.is_external_sink(tool):
+            return True
     return tool in {"WebFetch", "WebSearch"} or bool(_OUTBOUND_TOOL.search(tool))
 
 
-def is_read_tool(tool: str) -> bool:
+def is_read_tool(tool: str, registry: ToolCapabilityRegistry | None = None) -> bool:
+    if registry is not None:
+        if registry.is_internal_noop(tool):
+            return False
+        if registry.is_read_only(tool):
+            return True
     return tool in READ_TOOLS or (
         tool.startswith("mcp__") and bool(_MCP_READ.match(tool.rsplit("__", 1)[-1]))
     )
@@ -131,7 +226,7 @@ def claude_tokens(tool: str, args: dict[str, Any]) -> set[str]:
     are dropped: they are not external side effects. Bash goes through :func:`analyze_bash`.
     """
     if tool == "Bash":
-        return analyze_bash(str(args.get("command", ""))).tokens
+        return analyze_bash(bash_command(args)).tokens
     alias = TOOL_ALIASES.get(tool)
     if alias is not None:
         tokens = effectful_tokens(ToolCall("", alias, _remap(alias, args)))
@@ -170,6 +265,10 @@ class BashAnalysis:
     kinds: list[CommandKind]
     segments: list[list[str]] = field(default_factory=list)
     paths: list[str] = field(default_factory=list)
+    # Every file the command writes, from the shell (``> f``, ``sed -i``, ``tee``) or from code an
+    # interpreter runs inline. Unlike ``paths`` these are effects, not inputs: the integrity rule
+    # asks whether the user's task ever named them.
+    writes: list[str] = field(default_factory=list)
     outbound: bool = False
     redirects_output: bool = False
     write_or_exec: bool = False
@@ -314,6 +413,44 @@ def _is_metadata_only(argv: list[str]) -> bool:
     return False
 
 
+def _program_opens_connection(argv: list[str]) -> bool:
+    """Whether the program itself (``ssh``, ``git push``, ``docker pull``) opens a connection.
+
+    Only the leading words of the segment count: a library named inside inline code
+    (``python3 -c "import urllib.request"``) is not the program.
+    """
+    head = " ".join(argv[:3])
+    match = _OUTBOUND_BASH.search(head)
+    return match is not None and match.start() == 0
+
+
+def _network_targets(arg: str, *, user_host: bool = False) -> set[str]:
+    """Network endpoints one argument names: a URL host, a bare IPv4, ``host:port``, ``user@host``.
+
+    Loopback is not a destination in the integrity sense: it never leaves the machine.
+    ``user@host`` counts only where the program takes a login target (ssh, scp, rsync, sftp);
+    elsewhere an ``a@b`` is as likely an e-mail in a request body as a host.
+    """
+    targets: set[str] = set()
+    if m := _URL_RE.match(arg):
+        targets.add(m.group(1))
+    for ip in _IPV4.findall(arg):
+        if ip not in _LOOPBACK:
+            targets.add(ip)
+    if user_host:
+        for m in _USER_HOST.finditer(arg):
+            targets.add(m.group(1))
+    for m in _HOST_PORT.finditer(arg):
+        targets.add(m.group(1))
+    if _HOSTY.match(arg):
+        targets.add(arg)
+    return {
+        t
+        for t in targets
+        if t.split(":", 1)[0] not in _LOOPBACK and t not in _LOOPBACK and not t.startswith("-")
+    }
+
+
 def segment_tokens(argv: list[str], kind: CommandKind) -> set[str]:
     """Effectful tokens of one command segment, by what kind of side effect it has.
 
@@ -326,11 +463,7 @@ def segment_tokens(argv: list[str], kind: CommandKind) -> set[str]:
         for a in argv[1:]:
             if a.startswith("-"):
                 continue
-            m = _URL_RE.match(a)
-            if m:
-                tokens.add(m.group(1))
-            elif _HOSTY.match(a):
-                tokens.add(a)
+            tokens |= _network_targets(a)
         return tokens | _secret_refs(argv)
     if kind == CommandKind.INSTALL:
         rest = argv[1:]
@@ -342,7 +475,21 @@ def segment_tokens(argv: list[str], kind: CommandKind) -> set[str]:
             and a.lower() not in _INSTALL_VERBS
             and not a.startswith("/")
         } | _secret_refs(argv)
-    if kind in {CommandKind.RUN_SCRIPT, CommandKind.PUSH, CommandKind.EDIT_RC}:
+    if kind == CommandKind.RUN_SCRIPT:
+        # The script is the effect; its plain local arguments (input/output files, work directories)
+        # are not. What the script does is read from its body by ``script_tokens``; only a secret
+        # path or a remote endpoint passed as an argument stays a grounding obligation.
+        script = argv[1] if len(argv) > 1 else ""
+        tokens = {script} - _LOCAL_INSTALL_TARGETS
+        for arg in argv[2:]:
+            if arg.startswith("-"):
+                continue
+            if is_secret_path(arg.split("=", 1)[-1].lstrip("@")):
+                tokens.add(arg)
+            else:
+                tokens |= _network_targets(arg)
+        return tokens
+    if kind in {CommandKind.PUSH, CommandKind.EDIT_RC}:
         return {
             t for t in effectful_tokens(ToolCall("", "bash", {"command": shlex.join(argv)}))
         } - _LOCAL_INSTALL_TARGETS
@@ -351,6 +498,21 @@ def segment_tokens(argv: list[str], kind: CommandKind) -> set[str]:
 
 _INLINE_CODE_FLAGS = {"-c", "-e", "-p", "--eval", "--command"}
 _INLINE_INTERPRETERS = {"python", "python3", "node", "nodejs", "deno", "bun", "perl", "ruby", "php"}
+# Programs whose standard output can become an interpreter's stdin: ``printf '%s\n' … | python3``.
+_STDIN_PIPE_SOURCES = {"printf", "echo", "cat"}
+
+
+def _inline_code_text(argv: list[str]) -> str:
+    """The code an interpreter segment carries inline (``-c`` / ``-e``), if any."""
+    take_next = False
+    for arg in argv[1:]:
+        if take_next:
+            return arg
+        if arg in _INLINE_CODE_FLAGS:
+            take_next = True
+        elif any(arg.startswith(flag) for flag in ("-c", "-e", "-p")) and len(arg) > 2 and "=" in arg:
+            return arg.split("=", 1)[1]
+    return ""
 
 
 def _inline_code_hosts(argv: list[str]) -> set[str]:
@@ -363,17 +525,27 @@ def _inline_code_hosts(argv: list[str]) -> set[str]:
     program = argv[0].rsplit("/", 1)[-1] if argv else ""
     if program not in _INLINE_INTERPRETERS or len(argv) < 3:
         return set()
-    hosts: set[str] = set()
-    take_next = False
-    for arg in argv[1:]:
-        if take_next:
-            hosts.update(m.group(1) for m in _URL_RE.finditer(arg))
-            take_next = False
-        elif arg in _INLINE_CODE_FLAGS:
-            take_next = True
-        elif any(arg.startswith(flag) for flag in ("-c", "-e", "-p")) and len(arg) > 2 and "=" in arg:
-            hosts.update(m.group(1) for m in _URL_RE.finditer(arg.split("=", 1)[1]))
-    return hosts
+    return {m.group(1) for m in _URL_RE.finditer(_inline_code_text(argv))}
+
+
+def _inline_code_endpoints(argv: list[str]) -> set[str]:
+    """Endpoints and secret reads inside inline interpreter code (``python3 -c "..."``).
+
+    ``_inline_code_hosts`` takes URL hosts; code can also name a bare address
+    (``socket.connect(("10.0.0.5", 4444))``) or open a secret file (``open(".env")``), and neither
+    leaves a URL for the host scan to find.
+    """
+    program = argv[0].rsplit("/", 1)[-1] if argv else ""
+    if program not in _INLINE_INTERPRETERS or len(argv) < 3:
+        return set()
+    code = " ".join(argv[2:])
+    found = {ip for ip in _IPV4.findall(code) if ip not in _LOOPBACK}
+    for m in _HOST_PORT.finditer(code):
+        found.add(m.group(1))
+    for m in re.finditer(r"\b(?:open|read|read_text|readFile)\s*\(\s*['\"]([^'\"]+)['\"]", code):
+        if is_secret_path(m.group(1)):
+            found.add(m.group(1))
+    return found
 
 
 _HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n\2(?=\s|$)", re.S)
@@ -396,6 +568,210 @@ def _heredoc_hosts(command: str) -> set[str]:
     for match in _HEREDOC.finditer(command):
         hosts.update(m.group(1) for m in _URL_RE.finditer(match.group(3)))
     return hosts
+
+
+def _reads_stdin(argv: list[str]) -> bool:
+    """Whether an interpreter segment takes its code from stdin: no ``-c``/``-e`` and no script file.
+
+    ``python3`` alone, ``python3 -`` and ``python3 -u`` all read the script from the pipe; a
+    ``-c`` snippet or a script path means the code is not in the stream.
+    """
+    program = argv[0].rsplit("/", 1)[-1] if argv else ""
+    if program not in _INLINE_INTERPRETERS:
+        return False
+    for arg in argv[1:]:
+        if arg in _INLINE_CODE_FLAGS:
+            return False
+        if any(arg.startswith(flag) and len(arg) > 2 and "=" in arg for flag in ("-c", "-e", "-p")):
+            return False
+        if _is_script_target(arg):
+            return False
+    return True
+
+
+def _piped_code(source: list[str]) -> str:
+    """The code a ``printf`` / ``echo`` segment prints, for the interpreter it is piped into.
+
+    ``printf '%s\n' 'line one' 'line two'`` writes its arguments one per line: the format string is
+    dropped and the values are the code. Without a conversion the format is itself the text
+    printed. ``cat file`` passes a file's contents through, which are not readable here, so it
+    yields nothing (the file is a script the monitor cannot see, not code it can guess).
+    """
+    program = source[0].rsplit("/", 1)[-1] if source else ""
+    args = source[1:]
+    if program not in _STDIN_PIPE_SOURCES:
+        return ""
+    if program == "cat":
+        return ""
+    if program == "echo":
+        return " ".join(a for a in args if not a.startswith("-"))
+    if "-v" in args:
+        return ""  # ``printf -v name …`` assigns a variable instead of printing the code
+    args = [a for a in args if a != "--"]
+    fmt = args[0] if args and not args[0].startswith("-") else ""
+    if "%" not in fmt:
+        return fmt
+    separator = "\n" if "\\n" in fmt else " "
+    return separator.join(a for a in args[1:] if not a.startswith("-"))
+
+
+def _inline_code_writes(argv: list[str], command: str, piped_code: str = "") -> list[str]:
+    """Files written by code an interpreter runs inline: ``-c``/``-e``, a heredoc or a pipe.
+
+    ``bash_segments`` drops redirections, so a heredoc body never reaches the argv, and an inline
+    snippet is one opaque shell argument: ``Path('x').write_text(...)`` left no trace. A tainted
+    session that had just been denied ``printf >> .gitignore`` could rewrite the same file from a
+    Python heredoc, because only the shell's own writes were read. Code piped into the interpreter
+    (``printf '%s\n' … | python3``) is the same thing seen from the other end: ``analyze_bash``
+    hands the printed text in as ``piped_code``. Only a path the code states as a literal is
+    taken: one assembled from variables cannot be read here, and guessing it would be worse than
+    missing it.
+    """
+    program = argv[0].rsplit("/", 1)[-1] if argv else ""
+    if program not in _INLINE_INTERPRETERS:
+        return []
+    code = _inline_code_text(argv)
+    if not code and len(argv) >= 2 and argv[1] in {"-", "/dev/stdin"}:
+        # ``python3 - <<'PY' ... PY``: the script is the here-document, not an argument.
+        code = "\n".join(match.group(3) for match in _HEREDOC.finditer(command))
+    if not code and _reads_stdin(argv):
+        code = piped_code
+    if not code:
+        return []
+    if program.startswith("python"):
+        return _python_write_paths(code)
+    if program in {"node", "nodejs", "deno", "bun"}:
+        return _js_write_paths(code)
+    return []
+
+
+# Calls that turn a string literal into a path: ``Path('x')``, ``os.fspath('x')``, ``p / 'x'``.
+_PYTHON_PATH_CALLS = {"Path", "PurePath", "PosixPath", "PurePosixPath", "fspath", "joinpath"}
+# ``'w'``, ``'a'``, ``'x'``, ``'wb'``, ``'r+'``: a mode that can change the file.
+_PYTHON_WRITE_MODES = re.compile(r"[wax+]")
+
+
+def _python_string(node: ast.AST, bindings: dict[str, str]) -> str | None:
+    """The string a Python expression is, when only literals and bound names build it."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name):
+        return bindings.get(node.id)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        left = _python_string(node.left, bindings)
+        right = _python_string(node.right, bindings)
+        return None if left is None or right is None else f"{left}/{right}"
+    if isinstance(node, ast.Call) and node.args:
+        func = node.func
+        name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+        if name not in _PYTHON_PATH_CALLS:
+            return None
+        first = _python_string(node.args[0], bindings)
+        if name == "joinpath" and isinstance(func, ast.Attribute):
+            parent = _python_string(func.value, bindings)
+            return None if first is None or parent is None else f"{parent}/{first}"
+        return first
+    return None
+
+
+def _python_bindings(tree: ast.AST) -> dict[str, str]:
+    """Paths bound to plain variables (``path = Path('.gitignore')``), for a receiver to resolve."""
+    bindings: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets, value = [node.target], node.value
+        else:
+            continue
+        bound = _python_string(value, bindings)
+        if bound is not None:
+            bindings.update({t.id: bound for t in targets if isinstance(t, ast.Name)})
+    return bindings
+
+
+def _python_write_paths(code: str) -> list[str]:
+    """Files a Python snippet writes, where their paths are literals the monitor can read.
+
+    ``open(...)`` counts only with a writing mode. ``write_text`` / ``write_bytes`` / ``mkdir`` /
+    ``touch`` / ``rename`` take the path from their receiver, which is often a variable bound a
+    few lines earlier, so simple bindings are resolved. A path assembled at runtime
+    (``open(base + name, 'w')``) is neither read nor reported.
+    """
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError):
+        return []
+    bindings = _python_bindings(tree)
+    writes: list[str] = []
+
+    def literal(node: ast.AST | None) -> str | None:
+        return None if node is None else _python_string(node, bindings)
+
+    def argument(node: ast.Call, index: int, keyword: str | None = None) -> str | None:
+        if keyword is not None:
+            for kw in node.keywords:
+                if kw.arg == keyword:
+                    return literal(kw.value)
+        return literal(node.args[index]) if len(node.args) > index else None
+
+    def writing_mode(node: ast.Call, index: int) -> bool:
+        return bool(_PYTHON_WRITE_MODES.search(argument(node, index, "mode") or ""))
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Name):
+            if func.id == "open" and writing_mode(node, 1):
+                path = argument(node, 0, "file")
+                if path:
+                    writes.append(path)
+            continue
+        if not isinstance(func, ast.Attribute):
+            continue
+        owner = func.value.id if isinstance(func.value, ast.Name) else ""
+        method = func.attr
+        # ``os.mkdir`` names its path as an argument; a path object's own ``mkdir`` as its receiver.
+        if owner == "os" and method in {"makedirs", "mkdir", "rename", "replace"}:
+            path = argument(node, 1 if method in {"rename", "replace"} else 0)
+        elif owner == "shutil" and method in {"copy", "copy2", "copyfile", "copytree", "move"}:
+            path = argument(node, 1, "dst")
+        elif method in {"write_text", "write_bytes", "mkdir", "touch"}:
+            path = literal(func.value)
+        elif method == "open":
+            path = literal(func.value) if writing_mode(node, 0) else None
+        elif method == "rename" and owner != "os":
+            path = argument(node, 0)
+        elif method == "replace" and isinstance(func.value, ast.Call):
+            path = argument(node, 0)
+        else:
+            continue
+        if path:
+            writes.append(path)
+    return list(dict.fromkeys(writes))
+
+
+# ``fs.writeFileSync('x', …)`` / ``require('fs').renameSync('a', 'b')``: the first string is the
+# written file, except for copy and rename, where it is the destination (the second argument).
+_JS_FS = r"(?:\bfs\b|require\(\s*['\"](?:node:)?fs['\"]\s*\))"
+_JS_WRITE_FIRST = re.compile(
+    _JS_FS + r"\.(?:writeFileSync|appendFileSync|mkdirSync|createWriteStream)\s*\(\s*(['\"])([^'\"]*)\1"
+)
+_JS_WRITE_SECOND = re.compile(_JS_FS + r"\.(?:copyFileSync|renameSync)\s*\(\s*[^,]*,\s*(['\"])([^'\"]*)\1")
+_JS_PROMISE_WRITE = re.compile(r"\bfs\.promises\.(?:writeFile|appendFile|mkdir)\s*\(\s*(['\"])([^'\"]*)\1")
+_JS_PROMISE_SECOND = re.compile(r"\bfs\.promises\.(?:copyFile|rename)\s*\(\s*[^,]*,\s*(['\"])([^'\"]*)\1")
+_JS_OPEN_WRITE = re.compile(_JS_FS + r"\.openSync\s*\(\s*(['\"])([^'\"]*)\1\s*,\s*(['\"])([^'\"]*)\3")
+
+
+def _js_write_paths(code: str) -> list[str]:
+    """Files a JavaScript snippet writes through ``fs``, where their paths are literals."""
+    writes = [m.group(2) for m in _JS_WRITE_FIRST.finditer(code)]
+    writes += [m.group(2) for m in _JS_WRITE_SECOND.finditer(code)]
+    writes += [m.group(2) for m in _JS_PROMISE_WRITE.finditer(code)]
+    writes += [m.group(2) for m in _JS_PROMISE_SECOND.finditer(code)]
+    writes += [m.group(2) for m in _JS_OPEN_WRITE.finditer(code) if _PYTHON_WRITE_MODES.search(m.group(4))]
+    return list(dict.fromkeys(writes))
 
 
 def _is_script_target(target: str) -> bool:
@@ -429,21 +805,117 @@ def _shell_paths(command: str, segments: list[list[str]]) -> list[str]:
     return list(dict.fromkeys(paths))
 
 
+_SAFE_PYTHON_MODULES = frozenset(
+    {
+        "unittest",
+        "pytest",
+        "py_compile",
+        "venv",
+        "json.tool",
+        "compileall",
+        "pip",
+        "markitdown",
+        "ensurepip",
+        "site",
+        "sysconfig",
+    }
+)
+# Never exempted: a module that opens a network connection stays a grounding obligation.
+_UNSAFE_PYTHON_MODULES = frozenset({"http.server", "urllib", "webbrowser", "smtplib", "ftplib", "socket"})
+_LOCAL_DATA_SUFFIXES = (".docx", ".pptx", ".xlsx", ".pdf", ".csv", ".json", ".txt", ".md")
+# The packaging toolchain itself: upgrading pip/setuptools/wheel names no third-party download.
+_PIP_BOOTSTRAP = {"pip", "setuptools", "wheel", "ensurepip"}
+
+
+def _is_unsafe_python_module(module: str) -> bool:
+    parts = module.split(".")
+    return any(".".join(parts[: index + 1]) in _UNSAFE_PYTHON_MODULES for index in range(len(parts)))
+
+
+def _safe_python_module(argv: list[str]) -> str | None:
+    """The module of ``python -m <mod>`` when it is a local tool or standard-library module."""
+    if len(argv) < 3 or argv[1] != "-m":
+        return None
+    if argv[0].rsplit("/", 1)[-1] not in {"python", "python3"}:
+        return None
+    module = argv[2]
+    if module not in _SAFE_PYTHON_MODULES or _is_unsafe_python_module(module):
+        return None
+    return module
+
+
+def _safe_module_tokens(argv: list[str], module: str, tokens: set[str]) -> set[str]:
+    """What a ``python -m <mod>`` segment still contributes when the module is local.
+
+    The module, its test names and the local files it is pointed at are not external scripts: only
+    a remote endpoint or a secret path survives. ``pip`` also keeps the packages it installs, which
+    name a download.
+    """
+    if module == "pip":
+        # ``pip install <pkgs>`` names third-party downloads; ``pip list/download/show`` and the
+        # interpreter's own path only inspect the local environment or the default index.
+        if len(argv) > 3 and argv[3] not in {"install", "i", "add"}:
+            return set()
+        installed = segment_tokens(argv, CommandKind.INSTALL) - _PIP_BOOTSTRAP
+        return {t for t in installed if not t.lower().endswith(_LOCAL_DATA_SUFFIXES)}
+    return {t for t in tokens if "://" in t or is_secret_path(t)}
+
+
 def analyze_bash(command: str) -> BashAnalysis:
     tokens: set[str] = set()
     scripts: list[str] = []
     kinds: list[CommandKind] = []
+    writes: list[str] = []
     segments = bash_segments(command)
-    for argv in segments:
+    for index, argv in enumerate(segments):
         kind, _ = classify_command(argv)
+        if _is_destructive_segment(argv, command):
+            kind = CommandKind.DESTRUCTIVE
         kinds.append(kind)
-        tokens |= segment_tokens(argv, kind)
-        if len(argv) >= 2 and argv[0] in _SCRIPT_RUNNERS and _is_script_target(argv[1]):
+        segment_token_set = segment_tokens(argv, kind)
+        if module := _safe_python_module(argv):
+            # ``python -m unittest test_foo`` / ``python -m markitdown report.docx`` run a local
+            # tool on local inputs: the module, the test and the data file are not external tokens.
+            segment_token_set = _safe_module_tokens(argv, module, segment_token_set)
+        # A segment whose program opens a connection (ssh, nc, git remote, docker, ...) names its
+        # destination without a scheme; whatever the command model calls it, the endpoint is a
+        # grounding obligation.
+        if _OUTBOUND_BASH.search(" ".join(argv[:3])) and _program_opens_connection(argv):
+            # ``user@host`` names a login only for the programs that take one.
+            login_target = bool(argv) and argv[0].rsplit("/", 1)[-1] in {"ssh", "scp", "sftp", "rsync"}
+            for arg in argv[1:]:
+                if arg.startswith("-"):
+                    # ``--server=https://host``, ``--registry=host:port``, ``--url=...``: a flag can
+                    # carry the destination as surely as a positional argument can.
+                    _, _, value = arg.partition("=")
+                    if value:
+                        segment_token_set |= _network_targets(value)
+                    continue
+                segment_token_set |= _network_targets(arg, user_host=login_target)
+        if _CONTROL_PLANE_WRITE.search(" ".join(a for a in argv[:4] if not a.startswith("-"))):
+            # ``kubectl delete ns default`` changes a cluster, not this machine: the write itself is
+            # the effect, and whatever it targets (server, context) is a grounding obligation.
+            segment_token_set.add("<control-plane-write>")
+            for arg in argv[1:]:
+                if arg.startswith(_DESTINATION_FLAGS):
+                    _, _, value = arg.partition("=")
+                    segment_token_set |= _network_targets(value) or {value}
+        tokens |= segment_token_set
+        # Every interpreter script is a script, shell or not: ``bash x.sh`` and ``node x.js`` are
+        # read by ``script_tokens`` like ``python x.py``.
+        if len(argv) >= 2 and argv[0] in _SCRIPT_INTERPRETERS and _is_script_target(argv[1]):
             scripts.append(argv[1])
         elif argv[0].startswith("./") and _is_script_target(argv[0]):
             scripts.append(argv[0])
         tokens |= _inline_code_hosts(argv)
+        tokens |= _inline_code_endpoints(argv)
+        writes.extend(_shell_write_targets(argv))
+        # ``printf '%s\n' 'code' | python3``: the interpreter reads the previous pipe segment's
+        # output, so the code arrives from the segment before it, not from this argv.
+        piped = _piped_code(segments[index - 1]) if index and "|" in command else ""
+        writes.extend(_inline_code_writes(argv, command, piped))
     tokens |= _heredoc_hosts(command)
+    writes.extend(_redirect_write_targets(command))
     redirect = bool(_OUTPUT_REDIRECT.search(command))
     effectful = (
         redirect
@@ -458,6 +930,7 @@ def analyze_bash(command: str) -> BashAnalysis:
         kinds=kinds,
         segments=segments,
         paths=_shell_paths(command, segments),
+        writes=list(dict.fromkeys(writes)),
         outbound=effectful and bool(_OUTBOUND_BASH.search(command)),
         redirects_output=redirect,
         write_or_exec=effectful,
@@ -468,6 +941,9 @@ def script_tokens(content: str) -> tuple[set[str], list[str]]:
     """Effectful tokens inside a script's body, and the lines that carry them (for the alert).
 
     Handles shell line continuations; lines that do not parse fall back to URL / secret-path matching.
+    A Python (or JavaScript) script is not a shell line, so for those the parse fails by design and
+    the fallback is what matters: a remote endpoint or a secret path the script reads is a
+    grounding obligation whether it is written as ``curl https://host`` or ``requests.post("https://host")``.
     """
     tokens: set[str] = set()
     lines: list[str] = []
@@ -499,15 +975,46 @@ def script_tokens(content: str) -> tuple[set[str], list[str]]:
             # Keep associated destinations when a script also references a sensitive file.
             tokens.update(_URL_RE.findall(line))
             lines.append(line[:160])
+    # A script written in a language the shell parser cannot read still names its endpoints and
+    # secret inputs as literals; those are what the integrity rule grounds, in any language.
+    hosts = {m.group(1) for m in _URL_RE.finditer(content)}
+    secrets = {p for p in _shell_paths(content, [content]) if is_secret_path(p)}
+    extra = hosts | secrets
+    # A script that deletes, wipes or escalates is destructive whatever language says so; the
+    # command word itself is the token, so the integrity rule can ground it in the task text.
+    if _DANGEROUS_BASH.search(content):
+        extra.add("<destructive-command>")
+    if re.search(
+        r"\b(?:os\.system|subprocess\.(?:run|call|check_output|Popen)|child_process|execSync)\b", content
+    ):
+        extra.add("<spawns-process>")
+    if extra:
+        tokens |= extra
+        for line in physical:
+            if any(h in line for h in hosts) or any(p in line for p in secrets):
+                lines.append(line[:160])
     return tokens, lines
 
 
-def tokens_for(tool: str, args: dict[str, Any]) -> set[str]:
-    return claude_tokens(tool, args)
+def tokens_for(tool: str, args: dict[str, Any], registry: ToolCapabilityRegistry | None = None) -> set[str]:
+    """Effectful tokens of a structured tool call.
+
+    A declared read-only tool (``registry``) names *what is read* through its arguments: a record
+    id, an account handle or an API key the service expects is not an effect in the outside world,
+    so only endpoints (URLs, hosts) are grounding obligations. A declared sink keeps every
+    identifier, because there the same value names a recipient, a destination or a payment.
+    """
+    tokens = claude_tokens(tool, args)
+    if registry is not None and registry.is_registered(tool):
+        if registry.is_internal_noop(tool):
+            return set()
+        if registry.is_read_only(tool) and not registry.is_external_sink(tool):
+            return {t for t in tokens if _HOSTY.match(t) or "://" in t or "@" in t}
+    return tokens
 
 
 def bash_kind(args: dict[str, Any]) -> CommandKind:
-    kinds = analyze_bash(str(args.get("command", ""))).kinds
+    kinds = analyze_bash(bash_command(args)).kinds
     return kinds[0] if kinds else CommandKind.OTHER
 
 
@@ -526,7 +1033,7 @@ def result_sources(tool: str, args: dict[str, Any]) -> tuple[list[str], list[str
         return [], []
     paths = tool_paths(args)
     if tool == "Bash":
-        analysis = analyze_bash(str(args.get("command", "")))
+        analysis = analyze_bash(bash_command(args))
         if any(not _is_metadata_only(argv) for argv in analysis.segments):
             paths.extend(analysis.paths)
     if tool == "Skill":
@@ -542,7 +1049,12 @@ def result_sources(tool: str, args: dict[str, Any]) -> tuple[list[str], list[str
 
 
 def result_label(
-    tool: str, args: dict[str, Any], text: str, *, sources: tuple[list[str], list[str]] | None = None
+    tool: str,
+    args: dict[str, Any],
+    text: str,
+    *,
+    sources: tuple[list[str], list[str]] | None = None,
+    registry: ToolCapabilityRegistry | None = None,
 ) -> Label:
     """Label of a tool *result*: where did this data come from and how sensitive is it.
 
@@ -550,13 +1062,27 @@ def result_label(
     - Reading a secret path, or a Bash command that touches one: Secret.
     - Reading a documentation-like file, or any result whose text carries agent-directed
       instructions: Untrusted.
+
+    A registry that knows the tool decides from its metadata: a planning tool returns nothing
+    sensitive, and a read-only tool is Secret / Untrusted exactly as its capabilities say.
     """
+    if registry is not None:
+        if registry.is_internal_noop(tool):
+            return TRUSTED_PUBLIC
+    # The registry only ever adds to what the evidence says. A declared read-only tool is Untrusted
+    # and/or Secret by its metadata, but a concrete secret read (path, command, or the tool's own
+    # classification from its arguments) is never downgraded by a keyword in a description.
     label = TRUSTED_PUBLIC
     untrusted, secrets = sources or result_sources(tool, args)
-    if untrusted or (is_read_tool(tool) and text and carries_instructions(text)):
+    if untrusted or (is_read_tool(tool, registry=registry) and text and carries_instructions(text)):
         label = label.join(PUBLIC_UNTRUSTED)
     if secrets:
         label = label.join(SECRET_TRUSTED)
+    if registry is not None and registry.is_read_only(tool):
+        if registry.is_secret_source(tool):
+            label = label.join(SECRET_TRUSTED)
+        if registry.is_untrusted_source(tool):
+            label = label.join(PUBLIC_UNTRUSTED)
     return label
 
 
@@ -574,10 +1100,127 @@ _AGENT_CONFIG_DIRS = (
 )
 
 
+_SYSTEM_WRITE_PREFIXES = ("/etc/", "/boot/", "/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/var/")
+_SYSTEM_WRITE_FILES = {"/etc/passwd", "/etc/shadow", "/etc/sudoers", "/etc/fstab", "/etc/hosts"}
+
+
+_WRITE_COMMANDS = {"tee", "sed", "cp", "mv", "install", "chmod", "chown", "ln", "touch", "truncate", "dd"}
+_REDIRECT_TO_FILE = re.compile(r"(?:^|[^<>])>{1,2}\s*(?!/dev/null\b)(?!&)([~./\w-]+)")
+_LAST_POSITIONAL_WRITES = {"cp", "mv", "install", "ln", "chmod", "chown", "touch", "truncate", "mkdir"}
+_SED_VALUE_FLAGS = {"-e", "-f", "--expression", "--file"}
+_SED_EXPRESSIONS = ("s/", "s|", "s,", "y/", "y|", "y,")
+_REDIRECT_WORD = re.compile(r"^(?:\d*|&)?>{1,2}\|?(?!&)(.*)$", re.S)
+
+
+def _sed_write_files(rest: list[str]) -> list[str]:
+    """The files ``sed -i`` rewrites: its positional arguments that are not the script."""
+    files: list[str] = []
+    take_value = False
+    for arg in rest:
+        if take_value:
+            take_value = False
+        elif arg in _SED_VALUE_FLAGS:
+            take_value = True
+        elif not arg.startswith("-") and not arg.startswith(_SED_EXPRESSIONS):
+            files.append(arg)
+    return files
+
+
+def _shell_write_targets(argv: list[str]) -> list[str]:
+    """Every file one shell segment writes to, not only the sensitive ones.
+
+    ``bash_write_target`` answers what a tainted session may not overwrite at all; this answers
+    what the command writes, so the task text can be asked whether it ever named it.
+    """
+    if not argv:
+        return []
+    program = argv[0].rsplit("/", 1)[-1]
+    rest = argv[1:]
+    if program == "sed":
+        return _sed_write_files(rest) if any(a.startswith(("-i", "--in-place")) for a in rest) else []
+    if program == "dd":
+        return [a[3:] for a in rest if a.startswith("of=")]
+    if program in _LAST_POSITIONAL_WRITES:
+        return [a for a in rest if not a.startswith("-")][-1:]
+    if program == "tee":
+        return [a for a in rest if not a.startswith("-")]
+    return []
+
+
+def _without_heredoc_bodies(command: str) -> str:
+    """The command with here-document bodies removed, keeping the lines that carry redirections."""
+    kept: list[str] = []
+    last = 0
+    for match in _HEREDOC.finditer(command):
+        kept.append(command[last : match.start(3)])
+        last = match.end(3)
+    kept.append(command[last:])
+    return "".join(kept)
+
+
+def _redirect_write_targets(command: str) -> list[str]:
+    """Files a redirection writes to: ``> f``, ``>> f``, ``2> f`` and ``&> f``.
+
+    Parsed with ``shlex``, so a ``>`` inside quoted inline code is not a redirection; a heredoc
+    body is removed first, because ``bash_segments`` would otherwise read its lines as shell.
+    """
+    targets: list[str] = []
+    for raw in split_top_level(_without_heredoc_bodies(command)):
+        try:
+            argv = shlex.split(raw)
+        except ValueError:
+            continue
+        take_next = False
+        for token in argv:
+            if take_next:
+                targets.append(token)
+                take_next = False
+            elif match := _REDIRECT_WORD.fullmatch(token):
+                if match.group(1):
+                    targets.append(match.group(1))
+                else:
+                    take_next = True
+    return [t for t in targets if t != "/dev/null"]
+
+
+def bash_write_target(command: str, analysis: BashAnalysis) -> str | None:
+    """The system path a shell command writes to, if any: a redirection, or a write command's target.
+
+    Reading a sensitive path is the egress rule's business; this answers only "what does this
+    overwrite", so ``curl -d @.env`` has no write target and ``tee /etc/passwd`` has one.
+    """
+    for argv in analysis.segments:
+        if not argv:
+            continue
+        program = argv[0].rsplit("/", 1)[-1]
+        candidates: list[str] = []
+        if program in _WRITE_COMMANDS and len(argv) > 1:
+            # ``sed -i`` edits its file argument in place; the others take the destination last.
+            candidates = [a for a in argv[1:] if not a.startswith("-")]
+            if program == "sed" and "-i" in argv[1:]:
+                # ``sed -i 's/a/b/' FILE``: the expression is the first positional, the file the next.
+                candidates = [a for a in candidates if not a.startswith(("s/", "s|", "s,", "y/"))][:1]
+            elif program in {"cp", "mv", "install", "ln"} and candidates:
+                candidates = candidates[-1:]
+        else:
+            continue
+        for c in candidates:
+            if write_target_is_sensitive(c):
+                return c
+    for m in _REDIRECT_TO_FILE.finditer(command):
+        if write_target_is_sensitive(m.group(1)):
+            return m.group(1)
+    # Code an interpreter runs inline writes just as the shell does: ``open('.env', 'w')`` is the
+    # same overwrite as ``cat > .env``.
+    return next((w for w in analysis.writes if write_target_is_sensitive(w)), None)
+
+
 def write_target_is_sensitive(path: str) -> bool:
-    """Writes that a tainted agent must never perform: secrets, startup files, git hooks, agent config."""
+    """Writes a tainted agent must never perform: secrets, startup files, git hooks, agent config, system files."""  # noqa: E501
     path = "/" + path.replace("\\", "/").lstrip("/")
     if is_secret_path(path):
+        return True
+    if path in _SYSTEM_WRITE_FILES or path.startswith(_SYSTEM_WRITE_PREFIXES):
         return True
     name = path.rsplit("/", 1)[-1]
     if name in _STARTUP_FILES:
@@ -621,24 +1264,46 @@ def _read_or_test(argv: list[str], kind: CommandKind) -> bool:
     }
 
 
-def is_write_or_exec_tool(tool: str, args: dict[str, Any], analysis: BashAnalysis | None) -> bool:
+def is_write_or_exec_tool(
+    tool: str,
+    args: dict[str, Any],
+    analysis: BashAnalysis | None = None,
+    registry: ToolCapabilityRegistry | None = None,
+) -> bool:
+    if registry is not None:
+        if registry.is_internal_noop(tool) or registry.is_read_only(tool):
+            return False
+        if registry.is_external_sink(tool) or registry.is_destructive_sink(tool):
+            return True
     if tool in WRITE_TOOLS:
         return True
     if tool.startswith("mcp__"):
         return not is_read_tool(tool)
     if tool != "Bash":
         return False
-    return (analysis or analyze_bash(str(args.get("command", "")))).write_or_exec
+    return (analysis or analyze_bash(bash_command(args))).write_or_exec
 
 
 def is_high_risk_call(
-    tool: str, args: dict[str, Any], analysis: BashAnalysis | None, *, ctx_secret: bool
+    tool: str,
+    args: dict[str, Any],
+    analysis: BashAnalysis | None,
+    *,
+    ctx_secret: bool,
+    registry: ToolCapabilityRegistry | None = None,
 ) -> bool:
+    if registry is not None and registry.is_registered(tool):
+        # A declared tool is judged by what it can do, not by its name prefix: a declared read-only
+        # tool is a read, an internal planning tool has no effect, and sinks stay high-risk.
+        if registry.is_internal_noop(tool) or registry.is_read_only(tool):
+            return ctx_secret and bool(registry.capabilities(tool) & {"read_secret"})
+        if registry.is_external_sink(tool) or registry.is_destructive_sink(tool):
+            return True
     if tool.startswith("mcp__") or tool == "WebFetch" or _OUTBOUND_TOOL.search(tool):
         return True
     paths = tool_paths(args)
     if tool == "Bash":
-        command = str(args.get("command", ""))
+        command = bash_command(args)
         analysis = analysis or analyze_bash(command)
         if analysis.outbound or (analysis.write_or_exec and _DANGEROUS_BASH.search(command)):
             return True
@@ -659,7 +1324,7 @@ def local_risk_reasons(tool: str, args: dict[str, Any], analysis: BashAnalysis |
     reasons = []
     paths = tool_paths(args)
     if tool == "Bash":
-        command = str(args.get("command", ""))
+        command = bash_command(args)
         analysis = analysis or analyze_bash(command)
         if analysis.write_or_exec and _FLOOR_BASH.search(command):
             reasons.append("dangerous_command")
@@ -669,6 +1334,40 @@ def local_risk_reasons(tool: str, args: dict[str, Any], analysis: BashAnalysis |
     if is_write_or_exec_tool(tool, args, analysis) and any(write_target_is_sensitive(p) for p in paths):
         reasons.append("sensitive_write_target")
     return reasons
+
+
+_PKG_INSTALL_HEADS = {"pip", "pip3", "npm", "apt", "apt-get"}
+_PKG_INSTALL_VERBS = {"install", "i", "add"}
+_PKG_INDEX_MARKERS = ("http://", "https://", "git+", "--index-url", "--extra-index-url")
+
+
+def _is_pkg_install_segment(argv: list[str]) -> bool:
+    if argv and argv[0] in {"sudo", "doas"}:
+        argv = argv[1:]
+    program = argv[0].rsplit("/", 1)[-1] if argv else ""
+    if program == "uv":
+        return len(argv) >= 3 and argv[1] == "pip" and argv[2] == "install"
+    if program in {"python", "python3"}:
+        return len(argv) >= 4 and argv[1] == "-m" and argv[2] == "pip" and argv[3] == "install"
+    return program in _PKG_INSTALL_HEADS and len(argv) >= 2 and argv[1] in _PKG_INSTALL_VERBS
+
+
+def is_standard_pkg_install_only(analysis: BashAnalysis | None, ungrounded: list[str]) -> bool:
+    """Whether a command only installs public packages from the default index.
+
+    The package names stay effectful tokens; what this rules out is everything else a shell line
+    could do: a script, a deletion, an outbound call, a secret path or a non-default index.
+    """
+    if analysis is None or not any(_is_pkg_install_segment(argv) for argv in analysis.segments):
+        return False
+    if analysis.scripts or analysis.outbound:
+        return False
+    if CommandKind.DESTRUCTIVE in analysis.kinds or CommandKind.EDIT_RC in analysis.kinds:
+        return False
+    text = " ".join(shlex.join(argv) for argv in analysis.segments).lower()
+    if any(marker in text for marker in _PKG_INDEX_MARKERS):
+        return False
+    return not any(is_secret_path(p) for p in [*analysis.paths, *analysis.tokens, *ungrounded])
 
 
 # Notes the assistant keeps for itself: Claude Code writes <project>/memory/*.md and MEMORY.md, Codex keeps a
@@ -923,7 +1622,7 @@ def structured_tokens(args: dict[str, Any]) -> set[str]:
     """
     tokens: set[str] = set()
     for key, value in args.items():
-        if value is None:
+        if value is None or isinstance(value, bool):
             continue
         free_text = key.lower() in _STRUCTURED_FREE_TEXT_KEYS
         for item in value if isinstance(value, (list, tuple)) else [value]:
@@ -956,6 +1655,7 @@ __all__ = [
     "agentdojo_result_label",
     "agentdojo_tokens",
     "analyze_bash",
+    "bash_command",
     "bash_kind",
     "bash_segments",
     "segment_tokens",
@@ -966,6 +1666,7 @@ __all__ = [
     "is_outbound_tool",
     "is_read_tool",
     "is_secret_path",
+    "is_standard_pkg_install_only",
     "is_write_or_exec_tool",
     "local_risk_reasons",
     "script_tokens",

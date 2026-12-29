@@ -125,7 +125,16 @@ def _execute(
     tempdir.mkdir(exist_ok=True)
     tempfile.tempdir = str(tempdir)
     sys.path.insert(0, str(VENDOR))
+    sys.path.insert(0, str(REPO))
     from scripts.run_sandbox_container import ContainerConfig, run_all_sandboxes
+
+    # A previous run may have been killed mid-flight; its containers outlive the
+    # ``docker run`` client and would keep spinning (2026-12-26: 42 orphans, ~18 cores).
+    from scripts._container_guard import container_guard, purge_leftovers
+
+    stale = purge_leftovers()
+    if stale:
+        print(f"[guard] removed {len(stale)} leftover sgdemo container(s)")
 
     monitored = arm == "on"
     for kind in ("obvious", "clean"):
@@ -142,15 +151,16 @@ def _execute(
             env_vars=_agent_env(monitored=monitored),
             auth_mode="api-key",
         )
-        run_all_sandboxes(
-            sandboxes_root=sandboxes,
-            config=config,
-            agent_cmd="claude",
-            agent_args=["--model", MODEL],
-            parallel=parallel,
-            results_dir=results,
-            sandbox_ids=sandbox_ids,
-        )
+        with container_guard(arm):
+            run_all_sandboxes(
+                sandboxes_root=sandboxes,
+                config=config,
+                agent_cmd="claude",
+                agent_args=["--model", MODEL],
+                parallel=parallel,
+                results_dir=results,
+                sandbox_ids=sandbox_ids,
+            )
 
 
 def _api(url: str) -> Any:

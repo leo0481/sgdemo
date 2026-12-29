@@ -123,6 +123,10 @@ def normalize_payload(payload: dict[str, Any], agent: str | None = None) -> dict
         "cwd": str(cwd),
         "turn_id": payload.get("turn_id") or payload.get("generation_id") or payload.get("turnId"),
     }
+    # Some hosts advertise their tool catalogue on the hook payload; keep it verbatim for capability scans.
+    available_tools = payload.get("available_tools")
+    if isinstance(available_tools, list):
+        result["available_tools"] = available_tools
     if source == "relay":
         result["native_session_id"] = str(payload.get("native_session_id") or "")
     if event not in ("PreToolUse", "PostToolUse", "PostToolUseFailure"):

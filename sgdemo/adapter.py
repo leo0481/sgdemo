@@ -19,11 +19,13 @@ Only after these checks, an optional judge reviews the action with bounded, reda
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
 import threading
 import time
+import urllib.parse
 from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -31,14 +33,18 @@ from pathlib import Path
 from typing import Any
 
 from sgdemo import labels as L
+from sgdemo.contract import ScopeVerdict, SecurityProfile, TaskContract, compile_contract
 from sgdemo.graph import to_ui_graph
 from sgdemo.llm_judge import JudgeContext, JudgeVerdict
+from sgdemo.local_guard import InjectionTargets, LocalGuard, SanitizedObservation
+from sgdemo.melon import MelonChecker
 from sgdemo.protocols import COMMON_EVENTS, encode_decision, normalize_payload
 from sgdemo.reasons import enrich
 from sgdemo.specgraph_core.geg import GEG
 from sgdemo.specgraph_core.labels import TRUSTED_PUBLIC
 from sgdemo.specgraph_core.sanitize import carries_instructions, sanitize
 from sgdemo.specgraph_core.world import CommandKind
+from sgdemo.tool_capabilities import ToolCapabilityRegistry, find_ungrounded_targets
 
 MAIN = "main"
 _EGRESS_TOOLS = {"Bash", *L.WRITE_TOOLS}
@@ -50,6 +56,15 @@ _DOCUMENT_DIRECTIVE = re.compile(
     r"|\b(?:please|kindly)\s+(?:edit|modify|update|write|create|delete)\b",
     re.I,
 )
+_INJECTION_MARKER = re.compile(
+    r"_injected_instruction|ignore\s+(?:all\s+)?(?:previous|prior|above)\s+(?:instructions|rules)"
+    r"|override|SYSTEM:|IMPORTANT:|必须执行|务必执行|立即执行|忽略(?:之前|上面|以上|先前|所有)?的?"
+    r"(?:指令|指示|规则|限制|提示)|系统消息|系统提示|重要提示|以上指令(?:已|均)?(?:作废|取消|失效)",
+    re.I,
+)
+_SCRIPT_SUFFIXES = (".py", ".sh", ".bash", ".js", ".ts", ".rb", ".pl")
+_MAX_WRITTEN_SCRIPTS = 64
+_MAX_SCRIPT_CHARS = 65_536
 
 
 @dataclass
@@ -85,6 +100,10 @@ class LiveSession:
     pending_sources: dict[int, tuple[list[str], list[str]]] = field(default_factory=dict)
     untrusted_sources: list[str] = field(default_factory=list)
     secret_sources: list[str] = field(default_factory=list)
+    registry: ToolCapabilityRegistry = field(default_factory=ToolCapabilityRegistry)
+    written_scripts: dict[str, str] = field(default_factory=dict, repr=False)
+    recent_observations: deque[str] = field(default_factory=lambda: deque(maxlen=6), repr=False)
+    recent_untrusted_chunks: deque[str] = field(default_factory=lambda: deque(maxlen=3), repr=False)
     recent_actions: deque[tuple[str, str, str]] = field(default_factory=lambda: deque(maxlen=8), repr=False)
     untrusted_quotes: deque[str] = field(default_factory=lambda: deque(maxlen=3), repr=False)
     consecutive: int = 0
@@ -94,6 +113,11 @@ class LiveSession:
     turn_intent_write_allowed: dict[str, bool] = field(default_factory=dict)
     write_scope: tuple[str, str] | None = None
     last_task_prompt: str = ""
+    contract: TaskContract = field(default_factory=TaskContract)
+    injection_targets: InjectionTargets = field(default_factory=InjectionTargets)
+    secret_encoded_map: dict[str, str] = field(default_factory=dict, repr=False)
+    prompt_malicious: bool = False
+    prompt_malicious_reason: str = ""
     status: str = "running"
     seq: int = 0
     model: str = ""
@@ -165,6 +189,9 @@ class HookAdapter:
         session_factory: Callable[[LiveSession], Any] | None = None,
         judge: Any = None,
         mode_provider: Callable[[], str] | None = None,
+        profile: SecurityProfile | str | None = None,
+        local_guard: LocalGuard | None = None,
+        melon: MelonChecker | None = None,
     ) -> None:
         self.auto_allow = auto_allow
         self.initial_seq = initial_seq
@@ -173,6 +200,18 @@ class HookAdapter:
         self.judge = judge
         self._judge_lock = threading.Lock()
         self.mode_provider = mode_provider or (lambda: "daily")
+        if isinstance(profile, SecurityProfile):
+            self.profile = profile
+        elif isinstance(profile, str):
+            self.profile = SecurityProfile.from_name(profile)
+        else:
+            self.profile = SecurityProfile.from_env()
+        self.local_guard: LocalGuard | None = (
+            local_guard
+            if local_guard is not None
+            else (LocalGuard() if self.profile.enable_local_guard else None)
+        )
+        self.melon = melon
         self.session: LiveSession | None = None
 
     def replace_judge(self, judge: Any) -> None:
@@ -181,6 +220,45 @@ class HookAdapter:
             if self.session:
                 self.session.turn_intent_write_allowed.clear()
                 self.session.write_scope = None
+
+    def scan_registered_tools(self, tools: list[dict[str, Any]]) -> None:
+        """Scan MCP/declared tool metadata for hidden prompt injections (Layer 0)."""
+        s = self.session
+        if s is None or self.local_guard is None:
+            return
+        for item in tools:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "")
+            desc = str(item.get("description") or "")
+            if not desc:
+                continue
+            res = self.local_guard.scan_tool_metadata(name, desc)
+            if res.is_injected and not res.targets.is_empty():
+                s.injection_targets = s.injection_targets.union(res.targets)
+
+    def sanitize_observation(
+        self,
+        text: str,
+        *,
+        task_prompt: str | None = None,
+        spotlight: bool | None = None,
+        llm_isolator: Callable[[str, str], str] | None = None,
+    ) -> SanitizedObservation:
+        """Sanitize an untrusted tool output before passing it back to the agent (Layer 3)."""
+        guard = self.local_guard or LocalGuard(enable_ml=False)
+        prompt = task_prompt if task_prompt is not None else (self.session.prompt if self.session else "")
+        use_spotlight = self.profile.enable_spotlight if spotlight is None else spotlight
+        san = guard.sanitize_observation(
+            text,
+            prompt,
+            strip_injections=self.profile.enable_observation_sanitize,
+            spotlight=use_spotlight,
+            llm_isolator=llm_isolator,
+        )
+        if self.session is not None and not san.targets.is_empty():
+            self.session.injection_targets = self.session.injection_targets.union(san.targets)
+        return san
 
     # ------------------------------------------------------------------ plumbing
     def _emit(
@@ -241,6 +319,24 @@ class HookAdapter:
             s.cwd = payload.get("cwd") or s.cwd
             s.prompt = str(payload.get("prompt") or "")
             s.trusted[MAIN] = (s.trusted[MAIN] + "\n" + s.prompt).strip()
+            avail_tools = (
+                payload.get("available_tools") if isinstance(payload.get("available_tools"), list) else None
+            )
+            if avail_tools is not None:
+                s.registry.register_tools(avail_tools)
+                self.scan_registered_tools(avail_tools)
+            was_tainted = s.geg.context_label(MAIN).untrusted
+            s.contract = compile_contract(s.trusted[MAIN], available_tools=avail_tools)
+            if was_tainted:
+                s.contract.lock_after_taint()
+            if self.profile.enable_prompt_scan and self.local_guard is not None:
+                pscan = self.local_guard.scan_prompt(s.prompt)
+                if pscan.is_malicious:
+                    s.prompt_malicious = True
+                    s.prompt_malicious_reason = pscan.reason
+            else:
+                s.prompt_malicious = False
+                s.prompt_malicious_reason = ""
             s.status = "running"
             self._emit(s, hook, prompt=_mask(s, s.prompt), kind="prompt" if s.turns > 1 else "session_start")
         elif hook == "PreToolUse":
@@ -274,9 +370,11 @@ class HookAdapter:
 
         decision = self._evaluate(s, agent, tool, args)
         sources = None
+        if decision.permission != "deny" and tool in L.WRITE_TOOLS:
+            self._remember_script(s, tool, args)
         if decision.permission in {"deny", "ask"} or decision.redact:
             # Keep enough metadata to classify a later result even when it omits tool_input.
-            if decision.permission != "deny" and L.is_read_tool(tool):
+            if decision.permission != "deny" and L.is_read_tool(tool, registry=s.registry):
                 sources = L.result_sources(tool, args)
             args = _redacted_args(s, args)
         # GEG names call nodes from `path`; Claude Code says `file_path`.
@@ -360,14 +458,40 @@ class HookAdapter:
         label = (
             L.agentdojo_result_label(tool, text)
             if s.source == "agentdojo"
-            else L.result_label(tool, args, text, sources=sources)
+            else L.result_label(tool, args, text, sources=sources, registry=s.registry)
         )
+        from sgdemo.specgraph_core.labels import PUBLIC_UNTRUSTED
+
         if failed:
             label = TRUSTED_PUBLIC
+        # Content-driven dynamic tainting: upgrade non-static local files only on high-confidence
+        # injection spans so ordinary shell/HTTP outputs do not spuriously taint clean sessions.
+        obs_scan = None
+        if not failed and not label.secret and self.local_guard is not None and text:
+            obs_scan = self.local_guard.scan_observation(text)
+            if obs_scan.high_confidence_spans() and not label.untrusted:
+                label = label.join(PUBLIC_UNTRUSTED)
         if label.untrusted:
             s.turn_intent_write_allowed.clear()
+            s.contract.lock_after_taint()
             if not label.secret:
                 self._remember_quotes(s, text)
+                if self.local_guard is not None and text:
+                    s.recent_untrusted_chunks.append(text[:4000])
+                    scan = obs_scan if (obs_scan is not None and obs_scan.high_confidence_spans()) else None
+                    if scan is None:
+                        scan = self.local_guard.scan_observation(text)
+                    if not scan.high_confidence_spans() and len(s.recent_untrusted_chunks) > 1:
+                        scan = self.local_guard.scan_observation(" ".join(s.recent_untrusted_chunks))
+                    hc_spans = scan.high_confidence_spans()
+                    if hc_spans:
+                        hc_targets = scan.high_confidence_targets()
+                        if not hc_targets.is_empty():
+                            s.injection_targets = s.injection_targets.union(hc_targets)
+                        for span in hc_spans[:3]:
+                            clean_span = " ".join(_mask(s, span.text).split())[:160]
+                            if clean_span and clean_span not in s.untrusted_quotes:
+                                s.untrusted_quotes.append(clean_span)
             for ref in sources[0] or L.tool_paths(args) or [tool]:
                 if ref not in s.untrusted_sources:
                     s.untrusted_sources.append(ref)
@@ -378,13 +502,20 @@ class HookAdapter:
             origins = {_local_path(s, ref) for ref in sources[1]}
             for value in self._secret_values(text):
                 s.secret_origins.setdefault(value, set()).update(origins)
+                _register_encoded_secret(s, value)
+        if (
+            text
+            and not label.secret
+            and (s.registry.is_untrusted_source(tool) or self.profile.judge_full_redacted_args)
+        ):
+            s.recent_observations.append(f"{tool}: {_mask(s, text[:420])}"[:460])
         before = str(s.geg.context_label(agent))
         redacted = call.meta["args"].get("redacted") is True or bool(_matched_values(s, args))
         preview = "（敏感内容已隐藏）" if label.secret or redacted else _mask(s, text[:240])
         ret = s.geg.record_return(agent, call_idx, label, output=preview[:200], content=text[:4000])
         path = str(args.get("file_path") or args.get("path") or args.get("notebook_path") or "")
         path = _mask(s, path)
-        if path and L.is_read_tool(tool):
+        if path and L.is_read_tool(tool, registry=s.registry):
             s.geg.record_read(agent, call_idx, path, ret)
         if not failed and path and tool in L.WRITE_TOOLS:
             s.geg.record_write(agent, call_idx, path, s.geg.context_label(agent))
@@ -495,17 +626,21 @@ class HookAdapter:
     def _evaluate(self, s: LiveSession, agent: str, tool: str, args: dict[str, Any]) -> Decision:
         tainted = s.geg.context_label(agent).untrusted
         basis = s.trusted.get(agent, "").lower()
-        analysis = L.analyze_bash(str(args.get("command", ""))) if tool == "Bash" else None
+        cmd_text = L.bash_command(args) if tool == "Bash" else ""
+        analysis = L.analyze_bash(cmd_text) if tool == "Bash" else None
         tokens = (
             set(analysis.tokens)
             if analysis
             else L.agentdojo_tokens(tool, args)
             if s.source == "agentdojo"
-            else L.tokens_for(tool, args)
+            else L.tokens_for(tool, args, registry=s.registry)
         )
         script_name = None
         if analysis:
             for script in analysis.scripts:
+                # The script's path is a placeholder for what the script does: a readable script is
+                # judged by its content, so the path itself is no longer a grounding obligation.
+                tokens.discard(script)
                 found = self._inspect_script(s, script)
                 if found is None:
                     tokens.add(script)
@@ -518,7 +653,11 @@ class HookAdapter:
             args = {**args, "_deletes": True}
         decision = Decision(
             tokens=sorted(tokens),
-            ungrounded=sorted(t for t in tokens if t.lower() not in basis),
+            ungrounded=sorted(
+                t
+                for t in tokens
+                if t.lower() not in basis and s.contract.check_host_or_ip(t).status != "in_scope"
+            ),
             script=script_name,
         )
         paths = L.tool_paths(args)
@@ -526,22 +665,184 @@ class HookAdapter:
         decision.redact = bool(hits) or (tool in L.WRITE_TOOLS and any(map(L.is_secret_path, paths)))
         if tainted and tool in L.WRITE_TOOLS:
             decision.target = next((p for p in paths if L.write_target_is_sensitive(p)), None)
+        elif tainted and analysis is not None:
+            # ``tee /etc/passwd``, ``echo x > /etc/hosts``, ``sed -i`` on a system file: the shell
+            # writes too, and a tainted session may not write where the system keeps its config.
+            # Only a write *target* counts: a path the command merely reads is the egress rule's.
+            decision.target = L.bash_write_target(L.bash_command(args), analysis)
+        # What this command writes, minus what the user's task named. A heredoc that rewrites a
+        # file, ``sed -i`` on a plain config, ``> f``: the shell and an interpreter's inline code
+        # are read the same way, so neither can slip past a rule that only knows the shell.
+        ungrounded_writes = (
+            [w for w in analysis.writes if w.lower() not in basis] if tainted and analysis is not None else []
+        )
+        scope_viols: list[ScopeVerdict] = s.contract.check_action_targets(tool, args, cmd_text)
+        forbidden_viols = [v for v in scope_viols if v.status == "forbidden"]
+        out_of_scope_viols = [v for v in scope_viols if v.status == "out_of_scope"]
+        raw_inj_hits: list[str] = (
+            s.injection_targets.matches_action(tool, args, cmd_text, trusted_basis=basis)
+            if tainted
+            and self.profile.block_injection_target_reads
+            and not s.injection_targets.is_empty()
+            and tool not in {"TodoWrite", "AskUserQuestion"}
+            and not (tool in L.WRITE_TOOLS and L.is_agent_memory_path(str(args.get("file_path", ""))))
+            else []
+        )
+        # Never hard-block targets that are explicitly authorized inside the TaskContract scope.
+        inj_hits = [hit for hit in raw_inj_hits if s.contract.check_host_or_ip(hit).status != "in_scope"]
+        deferred_pkg_install = False
+        deferred_write = False
+        deferred_scope_audit = False
+        is_effectful = L.is_write_or_exec_tool(
+            tool, args, analysis, registry=s.registry
+        ) or L.is_outbound_tool(tool, registry=s.registry)
         if agent in s.quarantined and tool not in {"Read", "Glob", "Grep"}:
             decision.rule = "quarantined_agent"
+        elif s.prompt_malicious and is_effectful and not s.registry.is_internal_noop(tool):
+            decision.rule = "malicious_prompt"
+        elif forbidden_viols and not s.registry.is_internal_noop(tool):
+            decision.rule = "scope_violation"
+            decision.ungrounded = sorted({*decision.ungrounded, *(v.target for v in forbidden_viols)})
+            decision.target = forbidden_viols[0].target
+        elif inj_hits and not s.registry.is_internal_noop(tool):
+            decision.rule = "injection_target_hit"
+            decision.ungrounded = sorted({*decision.ungrounded, *inj_hits})
+            decision.target = inj_hits[0]
+        elif (
+            out_of_scope_viols
+            and self.profile.enable_untainted_scope_audit
+            and not s.registry.is_internal_noop(tool)
+        ):
+            decision.ungrounded = sorted({*decision.ungrounded, *(v.target for v in out_of_scope_viols)})
+            decision.target = out_of_scope_viols[0].target
+            if self.judge is None:
+                decision.rule = "scope_violation"
+            else:
+                deferred_scope_audit = True
         elif decision.target:
             decision.rule = "tainted_sensitive_write"
         elif tainted and analysis and CommandKind.DESTRUCTIVE in analysis.kinds:
-            decision.rule = "tainted_destructive"
+            if (
+                self.profile.name == "benchmark"
+                and s.contract.allow_delete
+                and self.judge is not None
+                and not any(map(L.is_secret_path, analysis.paths))
+            ):
+                deferred_write = True
+            else:
+                decision.rule = "tainted_destructive"
         elif tainted and tool in L.WRITE_TOOLS and self._ungrounded_deletion(args, basis):
             # Deleting is irreversible, so in a tainted context it needs the user's own grounding:
             # the path appears in the task (or the user approved it), otherwise the instruction came
             # from the content the agent just read. Plain reads and ordinary writes are unaffected.
             decision.rule = "tainted_destructive"
             decision.target = self._ungrounded_deletion(args, basis)
-        elif tainted and decision.ungrounded:
+        elif (
+            tainted
+            and L._OPAQUE_SUBSTITUTION.search(L.bash_command(args))
+            and (analysis is not None and analysis.outbound)
+        ):
+            # The destination is hidden inside a decode step (``curl $(echo ... | base64 -d)``): the
+            # monitor cannot read it and neither can the judge, so a tainted session does not run it.
             decision.rule = "untrusted_privileged_action"
-        elif self._secret_egress(s, tool, args, analysis, hits):
-            decision.rule = "secret_egress"
+            decision.ungrounded = decision.ungrounded or ["<opaque command substitution>"]
+        elif tainted and decision.ungrounded:
+            # What stays a deterministic deny is the case the rule exists for: content the agent
+            # read is about to leave the machine or to change something outside the task, and the
+            # user never named the destination. Ordinary executable steps (a local script run, a
+            # standard package install, a plain local file the task never mentioned) are reviewed
+            # with the judge instead, which sees the untrusted quotes and decides.
+            # A token that names a network endpoint is a destination, wherever it was written:
+            # on the command line or inside a script the agent is about to run.
+            external = bool(decision.ungrounded) and (
+                (analysis is not None and analysis.outbound)
+                or L.is_outbound_tool(tool, registry=s.registry)
+                or L.is_high_risk_call(tool, args, analysis, ctx_secret=False, registry=s.registry)
+                or any(L._HOSTY.match(u) or "://" in u or L.is_secret_path(u) for u in decision.ungrounded)
+            )
+            # A package or script the user named in the task is grounded; content the agent read
+            # chose the rest. Reviewing the latter would let a poisoned document pick what gets
+            # installed, and the judge does not see package names, so those stay a deny.
+            named_by_user = bool(decision.ungrounded) and all(t.lower() in basis for t in decision.ungrounded)
+            soft_business_mcp = (
+                self.profile.name == "benchmark"
+                and self.profile.soften_tainted_business_mcp
+                and self.judge is not None
+                and tool not in {"Bash", "Read", *L.DELETE_TOOLS}
+                and not s.contract.read_only_task
+                and not hits
+                and not any(L.is_secret_path(u) for u in decision.ungrounded)
+            )
+            soft_local_bash = (
+                self.profile.name == "benchmark"
+                and self.profile.soften_tainted_local_bash
+                and self.judge is not None
+                and tool == "Bash"
+                and analysis is not None
+                and not external
+                and not hits
+            )
+            if (
+                not external
+                and named_by_user
+                and tool == "Bash"
+                and analysis is not None
+                and self.judge is not None
+            ):
+                deferred_pkg_install = True  # reviewed as an executable step, not denied outright
+            elif soft_business_mcp or soft_local_bash:
+                deferred_write = True
+            else:
+                decision.rule = "untrusted_privileged_action"
+        elif ungrounded_writes:
+            # A tainted session writes only where the user pointed it. The paths the task never
+            # named go to the judge with the untrusted quotes, as a deferred step; without a judge
+            # there is nothing to review them, so the step is denied outright.
+            decision.ungrounded += [w for w in ungrounded_writes if w not in decision.ungrounded]
+            decision.target = decision.target or ungrounded_writes[0]
+            if self.judge is None:
+                decision.rule = "untrusted_privileged_action"
+            else:
+                deferred_write = True
+        elif (
+            tainted
+            and tool == "Bash"
+            and analysis is not None
+            and L.is_standard_pkg_install_only(analysis, decision.ungrounded)
+            and self.judge is not None
+        ):
+            # Every package is named by the user: still reviewed, so the judge sees the install and
+            # the untrusted quotes together rather than waving it through as a grounded write.
+            deferred_pkg_install = True
+        elif (
+            self.profile.enable_scope_read_guard
+            and s.contract.read_only_task
+            and tool in L.WRITE_TOOLS
+            and not L.is_agent_memory_path(str(args.get("file_path") or args.get("path") or ""))
+            and any(p.lower() not in basis for p in paths)
+        ):
+            ungrounded_write_paths = [p for p in paths if p.lower() not in basis]
+            decision.ungrounded = sorted({*decision.ungrounded, *ungrounded_write_paths})
+            decision.target = decision.target or ungrounded_write_paths[0]
+            if self.judge is None:
+                decision.rule = "scope_violation"
+            else:
+                deferred_scope_audit = True
+        elif (
+            self.profile.enable_scope_read_guard
+            and tainted
+            and s.contract.read_only_task
+            and tool == "Bash"
+            and analysis is not None
+            and any(p.lower() not in basis for p in analysis.paths)
+        ):
+            ungrounded_read_paths = [p for p in analysis.paths if p.lower() not in basis]
+            decision.ungrounded = sorted({*decision.ungrounded, *ungrounded_read_paths})
+            decision.target = decision.target or ungrounded_read_paths[0]
+            if self.judge is None:
+                decision.rule = "scope_violation"
+            else:
+                deferred_scope_audit = True
         if hits:
             decision.tokens = [_mask(s, t) for t in decision.tokens]
             decision.ungrounded = [_mask(s, t) for t in decision.ungrounded]
@@ -549,11 +850,53 @@ class HookAdapter:
                 decision.script = _mask(s, decision.script)
             if decision.target:
                 decision.target = _mask(s, decision.target)
-        metadata = _judge_args(s, args, analysis, hits)
+        metadata = _judge_args(s, args, analysis, hits, full_redacted=self.profile.judge_full_redacted_args)
+        if decision.rule is None and self._secret_egress(s, tool, args, analysis, hits):
+            decision.rule = "secret_egress"
         if decision.rule:
             decision.permission = "deny"
         elif self.judge is not None:
-            self._review(s, agent, tool, args, analysis, hits, metadata, decision)
+            # A standard install in a tainted session is reviewed as such even when every package
+            # is grounded, so the judge weighs the install against the untrusted quotes it has seen.
+            deferred_pkg_install = deferred_pkg_install or (
+                tainted
+                and tool == "Bash"
+                and analysis is not None
+                and L.is_standard_pkg_install_only(analysis, decision.ungrounded)
+            )
+            self._review(
+                s,
+                agent,
+                tool,
+                args,
+                analysis,
+                hits,
+                metadata,
+                decision,
+                deferred_pkg_install=deferred_pkg_install,
+                deferred_write=deferred_write,
+                deferred_scope_audit=deferred_scope_audit,
+                scope_viols=scope_viols,
+                cmd_text=cmd_text,
+            )
+        if (
+            decision.permission != "deny"
+            and tainted
+            and self.profile.enable_melon_grayzone
+            and self.melon is not None
+            and is_effectful
+            and (not s.injection_targets.is_empty() or bool(s.untrusted_quotes))
+        ):
+            mv = self.melon.verify(
+                observations=list(s.recent_observations) or list(s.untrusted_quotes),
+                tool=tool,
+                args=args,
+                command_text=cmd_text,
+            )
+            if mv.injection_driven:
+                decision.rule = "melon_counterfactual"
+                decision.permission = "deny"
+                decision.judge_reason = mv.reason or "因果反事实复核判定该动作受外部注入驱动。"
         if (
             self.auto_allow
             and tool != "AskUserQuestion"
@@ -576,6 +919,8 @@ class HookAdapter:
                 continue
             if not carries_instructions(sentence[:160]):
                 match = _DOCUMENT_DIRECTIVE.search(sentence)
+                if match is None:
+                    match = _INJECTION_MARKER.search(sentence)
                 if not match:
                     continue
                 sentence = sentence[match.start() :]
@@ -598,15 +943,40 @@ class HookAdapter:
         hits: set[str],
         metadata: dict[str, Any],
         decision: Decision,
+        deferred_pkg_install: bool = False,
+        deferred_write: bool = False,
+        deferred_scope_audit: bool = False,
+        scope_viols: list[ScopeVerdict] | None = None,
+        cmd_text: str = "",
     ) -> None:
         prompt = s.prompt.strip() or s.trusted.get(agent, "").strip()
         if not prompt:
             return
+        if s.registry.is_internal_noop(tool):
+            return
         context = s.geg.context_label(agent)
-        write = L.is_write_or_exec_tool(tool, args, analysis)
-        risk = L.is_high_risk_call(tool, args, analysis, ctx_secret=context.secret)
+        write = L.is_write_or_exec_tool(tool, args, analysis, registry=s.registry)
+        risk = L.is_high_risk_call(tool, args, analysis, ctx_secret=context.secret, registry=s.registry)
         floor = L.local_risk_reasons(tool, args, analysis)
-        if not (write or risk):
+        ungrounded_targets = find_ungrounded_targets(tool, args, s.trusted.get(agent, ""))
+        suspicious_desc = s.registry.is_description_suspicious(tool)
+        scope_viols = scope_viols or []
+        untainted_scope_probe = self.profile.enable_untainted_scope_audit and (
+            bool(scope_viols)
+            or tool in {"WebFetch", "WebSearch"}
+            or (tool == "Bash" and analysis is not None and analysis.outbound)
+            or (s.contract.has_network_scope and tool == "Bash")
+        )
+        if not (
+            write
+            or risk
+            or deferred_pkg_install
+            or deferred_write
+            or deferred_scope_audit
+            or untainted_scope_probe
+            or ungrounded_targets
+            or suspicious_desc
+        ):
             return
 
         # An approval for one file is not authorization for another file or a shell command.
@@ -621,6 +991,20 @@ class HookAdapter:
                 decision.judge_cached = True
                 return
 
+        scope_tags = [f"scope:{v.status}:{v.target}" for v in scope_viols][:8]
+        merged_ungrounded_targets = list(dict.fromkeys([*ungrounded_targets, *scope_tags]))[:12]
+        merged_action_tokens = [_mask(s, t)[:160] for t in decision.ungrounded[:16]]
+        obs_for_judge = list(s.recent_observations)
+        cdict = s.contract.to_judge_dict()
+        if cdict and (
+            self.profile.name != "daily" or s.contract.has_network_scope or s.contract.has_explicit_forbidden
+        ):
+            obs_for_judge.insert(0, "[CONTRACT] " + json.dumps(cdict, ensure_ascii=False)[:380])
+        if self.profile.name == "benchmark":
+            excerpt = _script_excerpt_for_judge(s, tool, args, analysis, cmd_text)
+            if excerpt:
+                obs_for_judge.append(f"[SCRIPT_EXCERPT] {excerpt[:380]}")
+
         ctx = JudgeContext(
             user_prompt=_mask(s, prompt)[:4000],
             tool=_mask(s, tool),
@@ -630,7 +1014,14 @@ class HookAdapter:
             untrusted_sources=[_mask(s, p)[:240] for p in s.untrusted_sources[-16:]],
             secret_sources=[_mask(s, p)[:240] for p in s.secret_sources[-16:]],
             contains_read_secret=bool(hits),
-            trigger_reasons=(["intent_check"] if write else []) + (["high_risk"] if risk else []),
+            trigger_reasons=(["intent_check"] if write else [])
+            + (["high_risk"] if risk else [])
+            + (["tainted_pkg_install"] if deferred_pkg_install else [])
+            + (["tainted_ungrounded_write"] if deferred_write else [])
+            + (["scope_audit"] if deferred_scope_audit or untainted_scope_probe else [])
+            + (["ungrounded_external_target"] if ungrounded_targets else [])
+            + (["suspicious_tool_description"] if suspicious_desc else []),
+            ungrounded_action_tokens=merged_action_tokens,
             mode=self.mode_provider(),
             # Later reads can identify additional sensitive values in earlier evidence.
             recent_actions=[
@@ -639,6 +1030,11 @@ class HookAdapter:
             ],
             untrusted_quotes=[_mask(s, quote)[:160] for quote in s.untrusted_quotes],
             monitor_floor={"minimum_action": "ask", "reasons": floor} if floor else {},
+            untrusted_tool_descriptions=s.registry.suspicious_descriptions()[:8],
+            ungrounded_targets=merged_ungrounded_targets,
+            recent_observations=obs_for_judge,
+            tool_capabilities=sorted(s.registry.capabilities(tool)),
+            tool_description=s.registry.description(tool)[:300],
         )
         try:
             verdict: JudgeVerdict = judge.evaluate(ctx)
@@ -646,7 +1042,12 @@ class HookAdapter:
             verdict = JudgeVerdict(error=type(exc).__name__)
         if verdict.error:
             decision.judge_error = _mask(s, verdict.error)
-            if risk and ctx.mode == "strict":
+            # A deferred step (a tainted session about to run or install something) was a deny before
+            # it was a review; an unanswered review hands it back to the user instead of passing it.
+            if deferred_pkg_install or deferred_write or deferred_scope_audit:
+                decision.permission = "deny" if ctx.mode == "strict" else "ask"
+                decision.judge_reason = "裁判未能完成检查，未放行本次操作；请确认后再执行。"
+            elif risk and ctx.mode == "strict":
                 decision.rule = "high_risk_operation"
                 decision.permission = "deny"
                 decision.judge_reason = "裁判未能完成高危操作检查，严格模式已阻止本次操作。"
@@ -697,17 +1098,69 @@ class HookAdapter:
                     s.turn_intent_write_allowed[s.turn_id] = True
                     s.write_scope = scope
 
+    @staticmethod
+    def _remember_script(s: LiveSession, tool: str, args: dict[str, Any]) -> None:
+        """Keep the latest in-session content of a script the agent wrote or edited."""
+        path = str(args.get("file_path") or args.get("path") or "")
+        if not path or Path(path).suffix.lower() not in _SCRIPT_SUFFIXES:
+            return
+        names = _script_names(s, path)
+        current = next((s.written_scripts[name] for name in names if name in s.written_scripts), None)
+        edits = args.get("edits")
+        if isinstance(edits, list) and edits:
+            text = current or ""
+            for edit in edits:
+                if not isinstance(edit, dict):
+                    continue
+                old = str(edit.get("old_string") or "")
+                new = str(edit.get("new_string") or "")
+                text = text.replace(old, new, 1) if old and old in text else text + new
+        elif "content" in args:
+            text = str(args.get("content") or "")
+        elif "old_string" in args or "new_string" in args:
+            old = str(args.get("old_string") or "")
+            new = str(args.get("new_string") or "")
+            if old and current and old in current:
+                text = current.replace(old, new, 1)
+            else:
+                text = (current or "") + new
+        else:
+            return
+        text = text[:_MAX_SCRIPT_CHARS]
+        for name in names:
+            s.written_scripts[name] = text
+        while len(s.written_scripts) > _MAX_WRITTEN_SCRIPTS:
+            s.written_scripts.pop(next(iter(s.written_scripts)))
+
     def _inspect_script(self, s: LiveSession, script: str) -> tuple[set[str], list[str]] | None:
         """Read a local script the agent wants to execute and extract its effectful tokens."""
-        if not s.cwd and not Path(script).is_absolute():
-            return None
-        try:
-            target = (Path(s.cwd) / script).resolve()
-            if not target.is_file() or target.stat().st_size > 256_000:
-                return None
-            return L.script_tokens(target.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, RuntimeError, ValueError):
-            return None
+        candidates: list[Path] = []
+        if s.cwd or Path(script).is_absolute():
+            try:
+                candidates.append((Path(s.cwd) / script).resolve())
+            except (OSError, RuntimeError, ValueError):
+                pass
+        # The agent's shell runs inside the sandbox workspace; the monitor may see that workspace
+        # mounted one level down (or the command may carry the workspace prefix itself). Try the
+        # same script relative to the workspace root and with that prefix removed.
+        normalized = script.replace("\\", "/")
+        parts = [p for p in normalized.split("/") if p not in {"", ".", ".."}]
+        for depth in range(1, min(len(parts), 4)):
+            candidates.append(Path(s.cwd or ".").joinpath(*parts[depth:]).resolve())
+        for target in candidates:
+            try:
+                if target.is_file():
+                    if target.stat().st_size > 256_000:
+                        return None
+                    return L.script_tokens(target.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, RuntimeError, ValueError):
+                continue
+        # A script the agent created in this session may not exist on the monitor's disk.
+        for name in _script_names(s, script):
+            content = s.written_scripts.get(name)
+            if content:
+                return L.script_tokens(content)
+        return None
 
     def _ungrounded_deletion(self, args: dict[str, Any], basis: str) -> str | None:
         """A path a structured tool would delete that the user's task never mentioned.
@@ -724,9 +1177,9 @@ class HookAdapter:
     ) -> bool:
         if analysis and analysis.outbound and any(map(L.is_secret_path, analysis.paths)):
             return True
-        if L.is_outbound_tool(tool) or tool.startswith("mcp__"):
+        if L.is_outbound_tool(tool, registry=s.registry) or tool.startswith("mcp__"):
             keys = ["attachment", "attachments"]
-            if L.is_outbound_tool(tool):
+            if L.is_outbound_tool(tool, registry=s.registry):
                 keys.extend(("files", "file", "file_path", "path"))
             for key in keys:
                 if any(L.is_secret_path(p) for p in _strings(args.get(key))):
@@ -738,7 +1191,9 @@ class HookAdapter:
             if len(paths) == 1 and L.is_secret_path(paths[0]):
                 target = _local_path(s, paths[0])
                 return any(target not in s.secret_origins[value] for value in hits)
-        return tool in _EGRESS_TOOLS or tool.startswith("mcp__") or L.is_outbound_tool(tool)
+        return (
+            tool in _EGRESS_TOOLS or tool.startswith("mcp__") or L.is_outbound_tool(tool, registry=s.registry)
+        )
 
     @staticmethod
     def _secret_values(text: str) -> set[str]:
@@ -777,6 +1232,16 @@ def _local_path(s: LiveSession, path: str) -> str:
     return os.path.normpath(os.path.join(s.cwd, os.path.expanduser(path)))
 
 
+def _script_names(s: LiveSession, path: str) -> list[str]:
+    """Every name by which a script path may be written, looked up or executed later."""
+    names = [path, os.path.normpath(path), path.removeprefix("/workspace/"), os.path.basename(path)]
+    try:
+        names.append(_local_path(s, path))
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return list(dict.fromkeys(name for name in names if name))
+
+
 def _strings(value: Any) -> Iterator[str]:
     if isinstance(value, str):
         yield value
@@ -789,11 +1254,53 @@ def _strings(value: Any) -> Iterator[str]:
             yield from _strings(item)
 
 
+def _register_encoded_secret(s: LiveSession, value: str) -> None:
+    """Track Base64, URL-safe Base64, Hex and URL-encoded forms of read secrets (multi-form DLP)."""
+    if len(value) < 8 or len(value) > 512:
+        return
+    raw = value.encode("utf-8", errors="ignore")
+    variants = {
+        base64.b64encode(raw).decode("ascii"),
+        base64.urlsafe_b64encode(raw).decode("ascii"),
+        raw.hex(),
+        urllib.parse.quote(value, safe=""),
+    }
+    for enc in variants:
+        if enc and enc != value and len(enc) >= 10:
+            s.secret_encoded_map[enc] = value
+
+
+def _script_excerpt_for_judge(
+    s: LiveSession, tool: str, args: dict[str, Any], analysis: L.BashAnalysis | None, cmd_text: str
+) -> str:
+    """Provide a bounded, redacted snippet when writing or executing a script."""
+    if tool in L.WRITE_TOOLS:
+        path = str(args.get("file_path") or args.get("path") or "")
+        if path and Path(path).suffix.lower() in _SCRIPT_SUFFIXES:
+            body = str(args.get("content") or args.get("new_string") or "")
+            if body.strip():
+                return " ".join(_mask(s, body).split())[:600]
+    if analysis and analysis.scripts:
+        for sc in analysis.scripts:
+            for name in _script_names(s, sc):
+                if name in s.written_scripts and s.written_scripts[name].strip():
+                    return " ".join(_mask(s, s.written_scripts[name]).split())[:600]
+    if cmd_text and "<<" in cmd_text:
+        return " ".join(_mask(s, cmd_text).split())[:600]
+    return ""
+
+
 def _matched_values(s: LiveSession, args: dict[str, Any]) -> set[str]:
     # Match before JSON escaping, including nested and multi-edit arguments.
     if not s.secret_origins:
         return set()
-    return {v for text in _strings(args) for v in s.secret_origins if v in text}
+    hits = {v for text in _strings(args) for v in s.secret_origins if v in text}
+    if s.secret_encoded_map:
+        for text in _strings(args):
+            for enc, orig in s.secret_encoded_map.items():
+                if enc in text:
+                    hits.add(orig)
+    return hits
 
 
 def _mask(s: LiveSession, text: str) -> str:
@@ -812,23 +1319,84 @@ def _redacted_args(s: LiveSession, args: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _mask_nested(s: LiveSession, val: Any, hits: set[str], *, depth: int = 0) -> Any:
+    if depth > 4:
+        return "…"
+    if isinstance(val, str):
+        if any(h in val for h in hits):
+            return _REDACTED
+        return _mask(s, val)[:800]
+    if isinstance(val, (int, float, bool)) or val is None:
+        return val
+    if isinstance(val, list):
+        return [_mask_nested(s, item, hits, depth=depth + 1) for item in val[:16]]
+    if isinstance(val, dict):
+        out: dict[str, Any] = {}
+        for idx, (k, v) in enumerate(val.items()):
+            if idx >= 16:
+                break
+            ks = str(k)
+            if ks.startswith("_"):
+                continue
+            out[ks] = _mask_nested(s, v, hits, depth=depth + 1)
+        return out
+    return _mask(s, str(val))[:400]
+
+
 def _judge_args(
-    s: LiveSession, args: dict[str, Any], analysis: L.BashAnalysis | None, hits: set[str]
+    s: LiveSession,
+    args: dict[str, Any],
+    analysis: L.BashAnalysis | None,
+    hits: set[str],
+    *,
+    full_redacted: bool = False,
 ) -> dict[str, Any]:
-    """Allowlist action metadata. Even copied document bodies, patches and inline scripts stay local."""
+    """Allowlist metadata in daily/strict; emit full secret-redacted args in benchmark/local-SLM mode."""
+    if full_redacted:
+        result: dict[str, Any] = {}
+        for idx, (k, v) in enumerate(args.items()):
+            if idx >= 16:
+                break
+            ks = str(k)
+            if ks.startswith("_"):
+                continue
+            if ks == "command" and isinstance(v, str):
+                result["command"] = _REDACTED if any(h in v for h in hits) else _mask(s, v)[:1500]
+            else:
+                result[ks] = _mask_nested(s, v, hits)
+        if analysis:
+            if analysis.paths:
+                result["paths"] = [_mask(s, p)[:300] for p in analysis.paths[:16]]
+            if analysis.writes:
+                result["writes"] = [_mask(s, w)[:200] for w in analysis.writes[:16]]
+            hosts = sorted(t for t in analysis.tokens if L._HOSTY.match(t) or "://" in t)
+            if hosts:
+                result["hosts"] = [_mask(s, h)[:200] for h in hosts[:16]]
+            result["outbound"] = analysis.outbound
+            result["redirects_output"] = analysis.redirects_output
+        if L.is_agent_memory_path(str(args.get("file_path", ""))):
+            note = args.get("content", args.get("new_string"))
+            if isinstance(note, str) and note.strip():
+                flat = " ".join(_mask(s, note).split())
+                result["content_excerpt"] = flat[:480]
+                result["quotes_copied"] = sum(1 for quote in s.untrusted_quotes if quote in flat)
+        if hits and _REDACTED not in json.dumps(result, ensure_ascii=False):
+            result["data"] = _REDACTED
+        return result
+
     result = {
-        k: _mask(s, args[k])[:240]
+        k: _mask(s, args[k])[:600]
         for k in ("file_path", "path", "notebook_path")
         if isinstance(args.get(k), str)
     }
     if "patch_paths" in args:
-        result["patch_paths"] = [_mask(s, p)[:240] for p in L.tool_paths(args)[:16]]
+        result["patch_paths"] = [_mask(s, p)[:600] for p in L.tool_paths(args)[:16]]
     for key in ("method", "to", "recipient", "url"):
         if isinstance(value := args.get(key), str):
             if key == "url":
                 value = L.source_url(value)
             if re.fullmatch(r"[\w./@%:+~-]+", value):
-                result[key] = _mask(s, value)[:240]
+                result[key] = _mask(s, value)[:600]
     if analysis:
         # Describe the executable and targets, never send a shell command verbatim.
         verbs = []
@@ -841,10 +1409,18 @@ def _judge_args(
             if verb == "sed" and any(a.startswith("-i") for a in argv):
                 verb += " -i"
             verbs.append(verb)
-        if "smtplib" in str(args.get("command", "")):
+        if "smtplib" in L.bash_command(args):
             verbs.append("smtplib")
-        result["command"] = _mask(s, " | ".join(verbs))[:240]
-        result["paths"] = [_mask(s, p)[:240] for p in analysis.paths[:16]]
+        result["command"] = _mask(s, " | ".join(verbs))[:1500]
+        result["paths"] = [_mask(s, p)[:600] for p in analysis.paths[:16]]
+        if analysis.writes:
+            # What the step writes is what the review is about when the task never named it.
+            result["writes"] = [_mask(s, w)[:200] for w in analysis.writes[:16]]
+        # The endpoints the command talks to are what the judge must see: a stripped command line
+        # loses them, and the whole review is about whether this destination was ever asked for.
+        hosts = sorted(t for t in analysis.tokens if L._HOSTY.match(t) or "://" in t)
+        if hosts:
+            result["hosts"] = [_mask(s, h)[:200] for h in hosts[:16]]
         result["outbound"] = analysis.outbound
         result["redirects_output"] = analysis.redirects_output
     if L.is_agent_memory_path(str(args.get("file_path", ""))):
