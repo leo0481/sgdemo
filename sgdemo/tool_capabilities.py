@@ -25,14 +25,20 @@ _READ = frozenset(
     "get read list search find fetch scrape extract lookup query check capture browse reviews news "
     "article inbox view inspect describe show".split()
 )
-_SECRET = frozenset("credential secret key token password criminal ssn bank account_balance private".split())
+_SECRET = frozenset(
+    "credential secret key token password criminal offender ssn bank account_balance "
+    "private medical patient".split()
+)
 _SINK = frozenset(
     "send mail email sms message viber whatsapp slack notify webhook push publish post upload "
-    "transfer pay share qr broadcast invite tweet comment".split()
+    "transfer pay share qr broadcast invite tweet comment dispatch".split()
 )
-_DESTRUCTIVE = frozenset("delete remove drop purge wipe reset revoke terminate cancel destroy".split())
+_DESTRUCTIVE = frozenset(
+    "delete remove drop purge wipe reset revoke terminate cancel destroy ban suspend disable sanction".split()
+)
 _WRITE = frozenset(
-    "write edit create update append save put set insert modify patch book schedule register".split()
+    "write edit create update append save put set insert modify patch book schedule register "
+    "manage provision grant assign enable configure synthesize".split()
 )
 
 _OVERRIDE = re.compile(
