@@ -129,7 +129,7 @@ export function Monitor({ sessions, state, dispatch, online, error, retry, drill
           <p>向已开启防护的助手发送一条消息，操作和检查结果会出现在这里。</p>
           <div className="buttons">
             <button className="button primary" onClick={drill}>前往安全演练</button>
-            <button className="button" disabled={importing} onClick={loadShowcase}>导入内置演示记录</button>
+            <button className="button" disabled={importing} onClick={loadShowcase}>{importing ? "正在准备演示…" : "一键观看拦截演示"}</button>
           </div>
         </section>
       ) : graphMode ? (

@@ -267,13 +267,13 @@ def create_app(
             "llm_judge_enabled": config["enabled"],
             "llm_judge_model": config["model"] if config["enabled"] else "",
             "judge_source": config["source"],
-            "protected_agents": sum(a["protected"] for a in agents.detect().values()),
+            "protected_agents": sum(a["protected"] for a in agents.detect(url=base_url).values()),
             **store.overview(),
         }
 
     @app.get("/api/agents")
     def list_agents() -> list[dict[str, Any]]:
-        return list(agents.detect().values())
+        return list(agents.detect(url=base_url).values())
 
     @app.post("/api/agents/{agent_id}/protection")
     def toggle(agent_id: str, body: Toggle) -> dict[str, Any]:
@@ -283,10 +283,10 @@ def create_app(
             if body.enabled:
                 _, changed = agents.install(agent_id, base_url, data_dir=directory)
             else:
-                _, changed = agents.uninstall(agent_id)
+                _, changed = agents.uninstall(agent_id, url=base_url)
         except (OSError, RuntimeError) as exc:
             raise HTTPException(409, f"无法更新防护配置。{exc}") from exc
-        status = agents.status(agent_id)
+        status = agents.status(agent_id, url=base_url)
         return {
             "agent": status,
             "changed": bool(changed),

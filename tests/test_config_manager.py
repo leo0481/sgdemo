@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import json
 import os
-import shlex
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from sgdemo import agents, hooks
-from sgdemo.config_manager import hooks_block
+from sgdemo.config_manager import hook_argv, hooks_block
+from sgdemo.protection import read_json
 from sgdemo.protocols import EVENTS
 
 URL = "http://127.0.0.1:9876"
@@ -29,7 +29,9 @@ PATHS = {
 class ConfigManagerTest(unittest.TestCase):
     def setUp(self) -> None:
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.home)}, clear=True))
+        self.enterContext(
+            mock.patch.dict(os.environ, {"HOME": str(self.home), "USERPROFILE": str(self.home)}, clear=True)
+        )
 
     def test_paths_registration_and_clean_uninstall(self) -> None:
         self.assertEqual(set(agents.AGENTS), set(PATHS))
@@ -39,13 +41,16 @@ class ConfigManagerTest(unittest.TestCase):
                 self.assertTrue(changed)
                 self.assertEqual(path, self.home / filename)
                 self.assertFalse(agents.install(name, URL, PYTHON, data_dir=self.home)[1])
-                cfg = json.loads(path.read_text())
+                cfg = read_json(path)
                 block = cfg["hooks"]
                 if name == "zcode":
                     self.assertTrue(block["enabled"])
                     block = block["events"]
                     self.assertNotIn("SubagentStart", block)
                 self.assertEqual(set(block), set(EVENTS[name]))
+                directory = (
+                    self.home.as_posix() if os.name == "nt" and name == "codebuddy" else str(self.home)
+                )
                 for groups in block.values():
                     self.assertEqual(len(groups), 1)
                     if name == "cursor":
@@ -54,14 +59,10 @@ class ConfigManagerTest(unittest.TestCase):
                         handler = groups[0]
                     else:
                         handler = groups[0]["hooks"][0]
-                    if name == "zcode":
-                        argv = [handler["command"], *handler["args"]]
-                    else:
-                        argv = shlex.split(handler["command"])
-                        if name != "cursor":
-                            self.assertEqual(handler["type"], "command")
+                    if name not in ("cursor", "zcode"):
+                        self.assertEqual(handler["type"], "command")
                     self.assertEqual(
-                        argv,
+                        hook_argv(name, handler),
                         [
                             PYTHON,
                             "-P",
@@ -72,7 +73,7 @@ class ConfigManagerTest(unittest.TestCase):
                             "--url",
                             URL,
                             "--data-dir",
-                            str(self.home),
+                            directory,
                         ],
                     )
                 self.assertTrue(agents.status(name)["protected"])
@@ -103,8 +104,9 @@ class ConfigManagerTest(unittest.TestCase):
                 agents.install(name, URL, PYTHON)
                 backup = path.with_suffix(".json.sgdemo-bak")
                 self.assertEqual(backup.read_bytes(), raw)
-                self.assertEqual(backup.stat().st_mode & 0o077, 0)
-                cfg = json.loads(path.read_text())
+                if os.name != "nt":
+                    self.assertEqual(backup.stat().st_mode & 0o077, 0)
+                cfg = read_json(path)
                 handlers = cfg["hooks"]["events"] if name == "zcode" else cfg["hooks"]
                 if name != "cursor":
                     handlers[event][0]["hooks"].extend(handlers[event].pop()["hooks"])
@@ -114,20 +116,18 @@ class ConfigManagerTest(unittest.TestCase):
                 self.assertFalse(agents.install(name, URL + "/new", PYTHON)[1])
                 self.assertEqual(agents.status(name)["hook_count"], len(EVENTS[name]))
                 self.assertEqual(agents.uninstall(name)[1], len(EVENTS[name]))
-                self.assertEqual(json.loads(path.read_text()), {**original, "user_edit": "保留"})
+                self.assertEqual(read_json(path), {**original, "user_edit": "保留"})
                 self.assertEqual(backup.read_bytes(), raw)
 
     def test_uninstall_directly_from_mixed_group(self) -> None:
         path, _ = agents.install("claude")
-        config = json.loads(path.read_text())
+        config = read_json(path)
         group = config["hooks"]["PreToolUse"][0]
         user = {"type": "command", "command": "python -m sgdemo.hook --help"}
         group["hooks"].append(user)
         path.write_text(json.dumps(config))
         agents.uninstall("claude")
-        self.assertEqual(
-            json.loads(path.read_text()), {"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [user]}]}}
-        )
+        self.assertEqual(read_json(path), {"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [user]}]}})
 
     def test_zcode_restores_absent_false_true_and_empty_collections(self) -> None:
         for subtree in (
@@ -145,7 +145,7 @@ class ConfigManagerTest(unittest.TestCase):
                 agents.install("zcode", path=path)
                 agents.install("zcode", URL, path=path)
                 agents.uninstall("zcode", path=path)
-                self.assertEqual(json.loads(path.read_text()), original)
+                self.assertEqual(read_json(path), original)
 
     def test_migrate_only_recognized_legacy_zcode_entries(self) -> None:
         old = {
@@ -158,7 +158,7 @@ class ConfigManagerTest(unittest.TestCase):
         path = self.home / "config.json"
         path.write_text(json.dumps({"hooks": {"events": {"SubagentStop": [{"hooks": [old, user]}]}}}))
         agents.install("zcode", path=path)
-        self.assertEqual(json.loads(path.read_text())["hooks"]["events"]["SubagentStop"], [{"hooks": [user]}])
+        self.assertEqual(read_json(path)["hooks"]["events"]["SubagentStop"], [{"hooks": [user]}])
 
     def test_invalid_or_incompatible_file_left_intact(self) -> None:
         path = self.home / "hooks.json"
@@ -168,8 +168,17 @@ class ConfigManagerTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     agents.install("cursor", path=path)
                 self.assertEqual(path.read_text(), raw)
+
+    def test_symlink_config_left_intact(self) -> None:
+        path = self.home / "hooks.json"
+        path.write_text("{}", encoding="utf-8")
         link = self.home / "link.json"
-        link.symlink_to(path)
+        try:
+            link.symlink_to(path)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 1314:
+                raise
+            self.skipTest("Creating symbolic links requires a Windows privilege")
         with self.assertRaises(RuntimeError):
             agents.install("codex", path=link)
         self.assertTrue(link.is_symlink())
@@ -191,7 +200,7 @@ class ConfigManagerTest(unittest.TestCase):
         self.assertFalse(list(self.home.glob(".config.json.*")))
         agents.install("zcode", path=path)
         agents.uninstall("zcode", path=path)
-        self.assertEqual(json.loads(path.read_text()), {"hooks": {"enabled": False}})
+        self.assertEqual(read_json(path), {"hooks": {"enabled": False}})
 
     def test_detection_and_per_launch_settings(self) -> None:
         (self.home / "Applications/WorkBuddy.app").mkdir(parents=True)

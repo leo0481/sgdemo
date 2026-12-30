@@ -8,11 +8,14 @@ injected document talked the agent into. Every session is recorded and can be re
 Self-contained: the monitor core is vendored in `sgdemo/specgraph_core/` (from the research repo
 `codes/specgraph`, kept in sync with `scripts/sync_core.py`), so this directory is all you need to copy.
 
-新版桌面端和同版本的 `sgdemo` 安装好后，直接打开 **SpecGraph-Monitor.app**。首页没有会话也能使用。
+安装桌面包后，直接打开 **SpecGraph-Monitor**。首页没有会话也能使用。
+
+macOS 打开自包含 DMG 后，双击「双击安装并打开.command」按提示安装并启动。
+Windows 安装向导以简体中文为默认回退语言，匹配英文系统时显示英文。安装仅面向当前用户，无需管理员权限，并自动创建桌面快捷方式。
 
 - **保护总览** 支持 Claude Code、Codex CLI、WorkBuddy / CodeBuddy、ZCode、Cursor 和 Gemini CLI。开启防护后，请按卡片提示新建会话、重启助手或确认信任。
 - **安全演练** 可以准备「早安小站」。用助手打开练习目录，发送页面上的推荐提示词。重置会清除该练习目录内的修改。
-- **实时监控** 会显示助手的操作和拦截原因。也可以在总览点击「导入内置演示记录」，直接查看两段回放。
+- **实时监控** 会显示助手的操作和拦截原因。点击总览左下方的「一键观看拦截演示」，即可打开内置案例的逐步讲解。
 
 服务失联时，日常防护让助手按原有权限继续工作，严格模式会阻止新任务和工具操作。桌面端退出时会关闭自己启动的服务，已开启的助手配置会保留。
 
@@ -211,14 +214,23 @@ assistants. A block stays visible through later steps and the end of the session
 ## Desktop shell (Tauri)
 
 The Tauri v2 window starts on a bundled page. It reuses a healthy service at
-`http://127.0.0.1:8790` or launches `sgdemo web --no-open --host 127.0.0.1 --port 8790` and waits
-up to 12 seconds for a successful health check. Set `SGDEMO_BIN` in the app environment to select
-a custom executable. The service serves both the UI and the API. Quitting the app leaves a
-previously running service alone.
+`http://127.0.0.1:8790` or starts the bundled `sgdemo-backend` and waits up to 30 seconds.
+The backend serves the UI and API. Quitting the app stops the backend it started. Set `SGDEMO_BIN`
+in the app environment to select a custom executable.
 
-The same `src-tauri/` builds on Linux too (`deb`/`rpm`/AppImage) — verified on a rootless Ubuntu
-container: the build completes and the binary starts, but a rootless build cannot place WebKit's helper
-processes where WebKitGTK expects them, so use the browser there or `apt install` the `.deb`.
+Build the self-contained DMG or NSIS installer on its native host with Python 3.12, uv, Node 24
+and Rust. Use Xcode tools on macOS or the MSVC build tools on Windows. Run the matching command
+below. The script builds the frontend and backend, then writes the installer to `dist/installers/`
+or to `--output-dir`. The macOS build uses ad-hoc signing and `hdiutil` and works over SSH.
+
+```bash
+python3.12 packaging/build_installer.py --target macos-arm64
+py -3.12 packaging/build_installer.py --target windows-x64
+```
+
+The installer script adds `bundle.externalBin` through Tauri's `--config` option.
+The default Tauri config and `scripts/build-desktop.sh` build the thin shell for use with a
+separate `sgdemo` installation.
 
 ## Layout
 

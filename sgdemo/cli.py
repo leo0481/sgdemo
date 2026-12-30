@@ -9,6 +9,7 @@ Start like ``dsh web``::
     sgdemo zcode              # launch ZCode in the demo scenario, monitored
     sgdemo codebuddy          # launch WorkBuddy / CodeBuddy Code CLI, monitored
     sgdemo agents             # what is installed on this machine
+    sgdemo hook               # stdin/stdout hook bridge
     sgdemo relay status       # NeMo Relay and its monitoring plugin
     sgdemo showcase           # load two recorded sessions to replay in the UI
 """
@@ -90,13 +91,23 @@ def ensure_daemon(port: int, host: str, *, open_ui: bool, auto_allow: bool = Fal
         return False
     runs = runs_dir()
     runs.mkdir(parents=True, exist_ok=True)
-    cmd = [sys.executable, "-m", "sgdemo.cli", "web", "--port", str(port), "--host", host]
+    frozen = getattr(sys, "frozen", False)
+    entry = [] if frozen else ["-m", "sgdemo.cli"]
+    cmd = [sys.executable, *entry, "web", "--port", str(port), "--host", host]
     if not open_ui:
         cmd.append("--no-open")
     if auto_allow:
         cmd.append("--auto-allow")
+    cwd = data_dir() if frozen else ROOT
+    env = None
+    if frozen:
+        cwd.mkdir(parents=True, exist_ok=True)
+        # The new one-file instance owns its extraction directory after this command exits.
+        env = {**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"}
     with (runs / "daemon.log").open("a", encoding="utf-8") as output:
-        subprocess.Popen(cmd, cwd=ROOT, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+        subprocess.Popen(
+            cmd, cwd=cwd, env=env, stdout=output, stderr=subprocess.STDOUT, start_new_session=True
+        )
     for _ in range(60):
         if health(port, host):
             return True
@@ -172,7 +183,23 @@ def cmd_web(args: argparse.Namespace) -> int:
     banner(url, runs, monitor.judge_model)
     if not args.no_open:
         threading.Timer(0.8, open_ui, args=(url,), kwargs={"tauri": args.tauri}).start()
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    if os.environ.get("SGDEMO_STOP_ON_STDIN_EOF") == "1":
+        # The shell holds the write end for as long as it owns this one-file backend.
+        config = uvicorn.Config(
+            app, host=args.host, port=args.port, log_level="warning", timeout_graceful_shutdown=2
+        )
+        server = uvicorn.Server(config)
+
+        def stop_on_eof() -> None:
+            # The lifecycle pipe carries no input. A raw read also leaves Python's
+            # buffered stdin unlocked if uvicorn exits before the pipe closes.
+            os.read(0, 1)
+            server.should_exit = True
+
+        threading.Thread(target=stop_on_eof, daemon=True).start()
+        server.run()
+    else:
+        uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
     return 0
 
 
@@ -286,7 +313,7 @@ def cmd_install(args: argparse.Namespace) -> int:
     )
     for target in targets:
         if args.uninstall:
-            path, count = agents.uninstall(target)
+            path, count = agents.uninstall(target, url=_daemon_url(args))
             print(f"  {target:10s} 已移除 {count} 个钩子  {path}")
         else:
             path, changed = agents.install(target, _daemon_url(args), data_dir=data_dir())
@@ -470,6 +497,8 @@ def build_parser() -> argparse.ArgumentParser:
     a = sub.add_parser("agents", help="show which agents are installed and whether hooks are present")
     a.set_defaults(fn=cmd_agents)
 
+    sub.add_parser("hook", help="forward a JSON hook event from stdin")
+
     r = sub.add_parser("relay", help="管理 NeMo Relay 监控插件")
     r.set_defaults(fn=cmd_relay)
     actions = r.add_subparsers(dest="action", required=True)
@@ -485,8 +514,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    argv = sys.argv[1:] if argv is None else argv
     try:
+        if argv[:1] == ["hook"]:
+            from sgdemo.hook import main as hook_main
+
+            return hook_main(argv[1:])
+        args = build_parser().parse_args(argv)
         return int(args.fn(args))
     except KeyboardInterrupt:
         return 130

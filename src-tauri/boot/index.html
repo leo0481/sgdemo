@@ -30,8 +30,8 @@
       <div id="problem" role="alert" hidden>
         <p id="reason"></p>
         <ol>
-          <li>请确认本机已安装 <code>sgdemo</code>，并有权限运行它。</li>
-          <li>如果安装在其他位置，可将环境变量 <code>SGDEMO_BIN</code> 设为可执行文件的完整路径，然后重新打开应用。</li>
+          <li>请确认应用已完整安装，并有权限运行随附的保护服务。</li>
+          <li>排障时可将环境变量 <code>SGDEMO_BIN</code> 设为保护服务的完整路径，再重新打开应用。</li>
           <li>如果本机端口 <code>8790</code> 被其他应用占用，请关闭冲突的应用后重试。</li>
         </ol>
         <button onclick="location.reload()">重试</button>
@@ -47,7 +47,7 @@
     }
     setTimeout(() => {
       if (document.getElementById("problem").hidden) showProblem("等待本机保护服务响应超时。");
-    }, 15000);
+    }, 40000);
   </script>
 </body>
 </html>

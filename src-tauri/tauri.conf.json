@@ -28,6 +28,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "SpecGraph",
     "category": "DeveloperTool",
     "shortDescription": "SpecGraph 多助手安全守护",
     "icon": [
@@ -39,6 +40,14 @@
     ],
     "macOS": {
       "minimumSystemVersion": "10.15"
+    },
+    "windows": {
+      "nsis": {
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": false,
+        "installMode": "currentUser",
+        "installerHooks": "nsis-hooks.nsh"
+      }
     }
   },
   "mainBinaryName": "sgdemo"

@@ -1,4 +1,4 @@
-//! The daemon is a separate installation. We own only a Child returned by spawn().
+//! Find the desktop backend and shut down only the process started by this shell.
 use std::{
     env,
     io::{Read, Write},
@@ -11,8 +11,13 @@ use std::{
 };
 
 pub const ORIGIN: &str = "http://127.0.0.1:8790";
-const WAIT: Duration = Duration::from_secs(12);
+const WAIT: Duration = Duration::from_secs(30);
 const PROBE: Duration = Duration::from_millis(300);
+const SIDECAR: &str = "sgdemo-backend";
+const STOP_ON_EOF: &str = "SGDEMO_STOP_ON_STDIN_EOF";
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+const WEB_ARGS: [&str; 6] = ["web", "--no-open", "--host", "127.0.0.1", "--port", "8790"];
 const HEALTH_REQUEST: &[u8] =
     b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:8790\r\nConnection: close\r\n\r\n";
 
@@ -48,20 +53,53 @@ fn healthy(deadline: Instant) -> bool {
     false
 }
 
-fn candidates() -> Vec<PathBuf> {
+fn sidecar_names() -> [String; 2] {
+    let suffix = env::consts::EXE_SUFFIX;
+    let target = env!("SGDEMO_TARGET");
+    [format!("{SIDECAR}{suffix}"), format!("{SIDECAR}-{target}{suffix}")]
+}
+
+struct Candidate {
+    path: PathBuf,
+    stop_on_eof: bool,
+}
+
+fn candidates(bin: Option<PathBuf>, app: Option<&Path>, resources: Option<&Path>) -> Vec<Candidate> {
     let mut paths = Vec::new();
-    if let Some(bin) = env::var_os("SGDEMO_BIN") {
-        paths.push(PathBuf::from(bin));
+    if let Some(path) = bin {
+        // The explicit override may be a renamed sidecar. The legacy CLI is named sgdemo[.exe].
+        let legacy = path.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("sgdemo"));
+        paths.push(Candidate { path, stop_on_eof: !legacy });
     }
+    let names = sidecar_names();
+    let mut add_sidecars = |dir: &Path| {
+        for name in &names {
+            let path = dir.join(name);
+            if !paths.iter().any(|candidate| candidate.path == path) {
+                paths.push(Candidate { path, stop_on_eof: true });
+            }
+        }
+    };
+    if let Some(dir) = app.and_then(Path::parent) {
+        add_sidecars(dir);
+        #[cfg(target_os = "macos")]
+        if let Some(contents) = dir.parent() {
+            add_sidecars(&contents.join("Resources"));
+        }
+    }
+    if let Some(dir) = resources {
+        add_sidecars(dir);
+    }
+    let legacy = |path| Candidate { path, stop_on_eof: false };
     if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-        paths.push(home.join(".local/bin/sgdemo"));
-        paths.push(home.join(".local/share/uv/tools/sgdemo/bin/sgdemo"));
+        paths.push(legacy(home.join(".local/bin/sgdemo")));
+        paths.push(legacy(home.join(".local/share/uv/tools/sgdemo/bin/sgdemo")));
     }
-    paths.push("/opt/homebrew/bin/sgdemo".into());
-    paths.push("/usr/local/bin/sgdemo".into());
+    paths.push(legacy("/opt/homebrew/bin/sgdemo".into()));
+    paths.push(legacy("/usr/local/bin/sgdemo".into()));
     if let Some(path) = env::var_os("PATH") {
         let bin = format!("sgdemo{}", env::consts::EXE_SUFFIX);
-        paths.extend(env::split_paths(&path).map(|dir| dir.join(&bin)));
+        paths.extend(env::split_paths(&path).map(|dir| legacy(dir.join(&bin))));
     }
     paths
 }
@@ -77,29 +115,43 @@ fn executable(path: &Path) -> bool {
     path.is_file()
 }
 
-fn launch() -> Result<Child, &'static str> {
-    // The desktop binary is also named sgdemo. Never launch it recursively.
-    let this_app = env::current_exe().and_then(|p| p.canonicalize()).ok();
-    let mut error = "没有找到可运行的 sgdemo。";
-    for path in candidates().into_iter().filter(|p| executable(p)) {
-        if path.canonicalize().ok() == this_app {
+fn service_command(candidate: &Candidate) -> Command {
+    let mut command = Command::new(&candidate.path);
+    command
+        .args(WEB_ARGS)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if candidate.stop_on_eof {
+        // A one-file bootloader starts a second process. EOF lets that process exit and
+        // the bootloader clean up its temporary files, including on Windows.
+        command.stdin(Stdio::piped()).env(STOP_ON_EOF, "1");
+    } else {
+        command.stdin(Stdio::null()).env_remove(STOP_ON_EOF);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+fn launch(resources: Option<&Path>) -> Result<Child, &'static str> {
+    // The desktop binary is also named sgdemo. It can show up on PATH or in SGDEMO_BIN.
+    let app = env::current_exe().ok();
+    let this_app = app.as_ref().and_then(|p| p.canonicalize().ok());
+    let bin = env::var_os("SGDEMO_BIN").map(PathBuf::from);
+    let mut error = "没有找到可运行的保护服务。请检查应用安装。";
+    for candidate in candidates(bin, app.as_deref(), resources) {
+        if !executable(&candidate.path)
+            || (this_app.is_some() && candidate.path.canonicalize().ok() == this_app)
+        {
             continue;
         }
-        let mut command = Command::new(path);
-        command
-            .args(["web", "--no-open", "--host", "127.0.0.1", "--port", "8790"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
-        if let Ok(child) = command.spawn() {
+        if let Ok(child) = service_command(&candidate).spawn() {
             return Ok(child);
         }
-        error = "找到了 sgdemo，但无法运行。请检查安装和执行权限。";
+        error = "保护服务无法运行。请检查应用安装和执行权限。";
     }
     Err(error)
 }
@@ -107,6 +159,12 @@ fn launch() -> Result<Child, &'static str> {
 fn terminate(mut child: Child) {
     if !matches!(child.try_wait(), Ok(None)) {
         return;
+    }
+    if let Some(stdin) = child.stdin.take() {
+        drop(stdin);
+        if wait_for_exit(&mut child, Duration::from_secs(10)) {
+            return;
+        }
     }
     #[cfg(unix)]
     {
@@ -116,18 +174,45 @@ fn terminate(mut child: Child) {
             .args(["-TERM", &child.id().to_string()])
             .status()
             .is_ok_and(|status| status.success());
-        if sent {
-            let deadline = Instant::now() + Duration::from_millis(1500);
-            while Instant::now() < deadline {
-                if let Ok(Some(_)) = child.try_wait() {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
+        if sent && wait_for_exit(&mut child, Duration::from_millis(1500)) {
+            return;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        let system_root = env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let taskkill = PathBuf::from(system_root).join("System32/taskkill.exe");
+        let stopped = Command::new(taskkill)
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if stopped {
+            let _ = child.wait();
+            return;
         }
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+fn wait_for_exit(child: &mut Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    false
 }
 
 #[derive(Default)]
@@ -143,8 +228,8 @@ pub struct Service {
 }
 
 impl Service {
-    pub fn ensure_ready(&self) -> Result<(), &'static str> {
-        self.start_with(healthy, launch)
+    pub fn ensure_ready(&self, resources: Option<&Path>) -> Result<(), &'static str> {
+        self.start_with(healthy, || launch(resources))
     }
 
     fn start_with(
@@ -194,7 +279,7 @@ impl Service {
         if let Some(child) = process.child.take() {
             terminate(child);
         }
-        Err("等待了 12 秒，保护服务仍未就绪。")
+        Err("等待了 30 秒，保护服务仍未就绪。")
     }
 
     pub fn shutdown(&self) {
@@ -209,6 +294,49 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_override_then_bundled_sidecars() {
+        let root = Path::new("Install With Spaces").join("Contents");
+        let parent = root.join("MacOS");
+        let app = parent.join(format!("sgdemo{}", env::consts::EXE_SUFFIX));
+        let resources = root.join("Resources");
+        let explicit = root.join("custom backend");
+        let names = sidecar_names();
+
+        let paths = candidates(Some(explicit.clone()), Some(&app), Some(&resources));
+        assert_eq!(
+            paths[..5].iter().map(|candidate| &candidate.path).collect::<Vec<_>>(),
+            [
+                &explicit,
+                &parent.join(&names[0]),
+                &parent.join(&names[1]),
+                &resources.join(&names[0]),
+                &resources.join(&names[1])
+            ],
+        );
+        assert!(paths[..5].iter().all(|candidate| candidate.stop_on_eof));
+        assert!(paths[5..].iter().all(|candidate| !candidate.stop_on_eof));
+        assert_eq!(paths.iter().filter(|p| p.path == resources.join(&names[0])).count(), 1);
+        assert_eq!(candidates(None, Some(&app), Some(&parent))[0].path, parent.join(&names[0]));
+        #[cfg(target_os = "macos")]
+        assert_eq!(candidates(None, Some(&app), None)[2].path, resources.join(&names[0]));
+    }
+
+    #[test]
+    fn command_starts_loopback_daemon_with_sidecar_lifetime_pipe() {
+        let path = Path::new("Install With Spaces").join(format!("renamed{}", env::consts::EXE_SUFFIX));
+        let command = service_command(&candidates(Some(path.clone()), None, None)[0]);
+        assert_eq!(command.get_program(), path.as_os_str());
+        assert_eq!(command.get_args().collect::<Vec<_>>(), WEB_ARGS);
+        assert_eq!(
+            command.get_envs().find(|(name, _)| *name == STOP_ON_EOF).unwrap().1,
+            Some(std::ffi::OsStr::new("1"))
+        );
+        let legacy = PathBuf::from(format!("sgdemo{}", env::consts::EXE_SUFFIX));
+        let legacy = service_command(&candidates(Some(legacy), None, None)[0]);
+        assert!(legacy.get_envs().any(|(name, value)| name == STOP_ON_EOF && value.is_none()));
+    }
 
     #[test]
     fn only_accept_http_200() {

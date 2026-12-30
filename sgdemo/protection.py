@@ -18,7 +18,7 @@ _SETTINGS_LOCK = threading.Lock()
 def data_dir() -> Path:
     if override := os.getenv("SGDEMO_DATA_DIR") or os.getenv("SGDEMO_RUNS"):
         return Path(override).expanduser().absolute()
-    if (ROOT / "pyproject.toml").is_file():
+    if not getattr(sys, "frozen", False) and (ROOT / "pyproject.toml").is_file():
         return ROOT / "runs"
     if sys.platform == "darwin":
         base = Path.home() / "Library" / "Application Support"

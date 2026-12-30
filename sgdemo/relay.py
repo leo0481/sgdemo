@@ -57,7 +57,8 @@ def _binary() -> str | None:
 
 def _run(binary: str, *args: str) -> str:
     env = os.environ.copy()
-    env.setdefault("NEMO_RELAY_PYTHON", sys.executable)
+    if not getattr(sys, "frozen", False):
+        env.setdefault("NEMO_RELAY_PYTHON", sys.executable)
     try:
         # In 0.11.3 enable resolves the registered ID and accepts no scope flag.
         scope = [] if args[0] == "enable" else ["--user"]

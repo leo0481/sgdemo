@@ -16,9 +16,10 @@ pub fn run() {
                 return;
             }
             let service = view.state::<Arc<Service>>().inner().clone();
+            let resources = view.path().resource_dir().ok();
             let view = view.clone();
             thread::spawn(move || {
-                let result = service.ensure_ready().and_then(|()| {
+                let result = service.ensure_ready(resources.as_deref()).and_then(|()| {
                     view.navigate(ORIGIN.parse().expect("valid loopback URL"))
                         .map_err(|_| "服务已启动，但无法打开保护总览。")
                 });

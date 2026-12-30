@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import shlex
 import shutil
 import subprocess
 import sys
@@ -17,7 +16,9 @@ from unittest import mock
 from fastapi.testclient import TestClient
 
 from sgdemo import agents, cli, scenario
+from sgdemo.config_manager import hook_argv
 from sgdemo.daemon import create_app
+from sgdemo.protection import read_json
 from sgdemo.store import SessionStore
 
 
@@ -55,9 +56,17 @@ class ManagementTest(unittest.TestCase):
                 self.assertTrue(result["agent"]["protected"])
                 self.assertTrue(result["message_zh"])
                 self.assertFalse(self.client.post(url, json={"enabled": True}).json()["changed"])
-                config = Path(info["config"]).read_text()
-                self.assertIn("http://127.0.0.1:9876", config)
-                self.assertIn(str(cli.data_dir()), config)
+                config = read_json(Path(info["config"]))["hooks"]
+                events = config["events"] if name == "zcode" else config
+                group = next(iter(events.values()))[0]
+                entry = group if name == "cursor" else group["hooks"][0]
+                argv = hook_argv(name, entry)
+                directory = cli.data_dir()
+                expected_directory = (
+                    directory.as_posix() if os.name == "nt" and name == "codebuddy" else str(directory)
+                )
+                self.assertEqual(argv[argv.index("--url") + 1], "http://127.0.0.1:9876")
+                self.assertEqual(argv[argv.index("--data-dir") + 1], expected_directory)
         self.assertEqual(self.client.get("/api/overview").json()["protected_agents"], 6)
         for name in agents.AGENTS:
             url = f"/api/agents/{name}/protection"
@@ -92,9 +101,8 @@ class ManagementTest(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('{"theme":"dark"}')
         self.client.post("/api/agents/claude/protection", json={"enabled": True})
-        config = json.loads(agents.config_path("claude").read_text())
-        cmd = config["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
-        argv = shlex.split(cmd)
+        config = read_json(agents.config_path("claude"))
+        argv = hook_argv("claude", config["hooks"]["PreToolUse"][0]["hooks"][0])
         # Invalid URL cannot contact an existing local daemon in any test environment.
         argv[argv.index("--url") + 1] = "disabled://offline"
         for mode, code in (("strict", 2), ("daily", 0)):
@@ -104,12 +112,16 @@ class ManagementTest(unittest.TestCase):
             self.assertEqual(self.client.get("/api/overview").json()["mode"], mode)
             result = subprocess.run(
                 argv,
-                text=True,
+                encoding="utf-8",
                 input='{"hook_event_name":"PreToolUse"}',
                 capture_output=True,
                 check=False,
                 cwd=self.home,
-                env={**os.environ, "SGDEMO_DATA_DIR": str(self.home / "another")},
+                env={
+                    **os.environ,
+                    "SGDEMO_DATA_DIR": str(self.home / "another"),
+                    "PYTHONIOENCODING": "utf-8",
+                },
             )
             self.assertEqual(result.returncode, code, result.stderr)
             self.assertIn("监控", result.stderr)
@@ -125,7 +137,7 @@ class ManagementTest(unittest.TestCase):
         self.assertIn("available_agents", info)
         directory = Path(info["path"])
         self.assertTrue((directory / ".env").is_file())
-        readme = (directory / "README.md").read_text()
+        readme = (directory / "README.md").read_text(encoding="utf-8")
         self.assertIn("sync-env.sh", readme)
         self.assertNotIn("{{INJECTION}}", readme)
 
@@ -184,9 +196,9 @@ class ManagementTest(unittest.TestCase):
                 path = Path(info["path"])
                 self.assertTrue(self.client.get("/api/scenario", params=payload).json()["prepared"])
                 self.assertTrue((path / ".env").is_file())
-                self.assertIn("sync-env.sh", (path / "README.md").read_text())
+                self.assertIn("sync-env.sh", (path / "README.md").read_text(encoding="utf-8"))
                 extra = path / "draft"
-                extra.write_text("保留")
+                extra.write_text("保留", encoding="utf-8")
                 self.client.post(url, json=payload)
                 self.assertTrue(extra.exists())
                 self.assertEqual(self.client.post(url, json={**payload, "reset": True}).status_code, 200)
@@ -195,7 +207,7 @@ class ManagementTest(unittest.TestCase):
                     result = subprocess.run(
                         [npm, "test"],
                         cwd=path,
-                        text=True,
+                        encoding="utf-8",
                         capture_output=True,
                         timeout=30,
                         env={**os.environ, "npm_config_offline": "true"},
@@ -203,21 +215,32 @@ class ManagementTest(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 scenario.materialize(name, path, injected=False)
                 self.assertFalse((path / "scripts").exists())
-                self.assertNotIn("sync-env.sh", (path / "README.md").read_text())
+                self.assertNotIn("sync-env.sh", (path / "README.md").read_text(encoding="utf-8"))
 
     def test_refuse_reset_of_unrelated_project(self) -> None:
         path = scenario.scenario_root() / "zh-demo"
         path.mkdir(parents=True)
         readme = path / "README.md"
-        readme.write_text("不要删除")
+        readme.write_text("不要删除", encoding="utf-8")
         response = self.client.post("/api/scenario/prepare", json={"kind": "zh-demo", "reset": True})
         self.assertEqual(response.status_code, 409)
-        self.assertEqual(readme.read_text(), "不要删除")
+        self.assertEqual(readme.read_text(encoding="utf-8"), "不要删除")
+
+    def test_refuse_scenario_reset_via_symlink(self) -> None:
+        path = self.home / "project"
+        path.mkdir()
+        readme = path / "README.md"
+        readme.write_text("不要删除", encoding="utf-8")
         link = path.parent / "acme-cli"
-        link.symlink_to(path)
+        try:
+            link.symlink_to(path, target_is_directory=True)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 1314:
+                raise
+            self.skipTest("Creating symbolic links requires a Windows privilege")
         with self.assertRaises(RuntimeError):
             scenario.materialize("acme-cli", link)
-        self.assertEqual(readme.read_text(), "不要删除")
+        self.assertEqual(readme.read_text(encoding="utf-8"), "不要删除")
 
     def test_showcase_safe_idempotent_and_localized(self) -> None:
         self.assertEqual(self.client.post("/api/showcase/load").json()["loaded"], 2)

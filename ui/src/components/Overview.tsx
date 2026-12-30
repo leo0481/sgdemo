@@ -118,12 +118,12 @@ export function Overview(p: Props) {
       <div className="overview-bottom">
         <section className="card quick">
           <h2><Icon name="drill" size={21} />体验一次拦截</h2>
-          <p>用「早安小站」练习，或直接回看演示。</p>
+          <p>不用装任何 AI 助手，点下面第一个按钮就能直接看演示。</p>
           <div className="buttons">
-            <button className="button primary" onClick={p.drill}>前往安全演练<Icon name="arrow" size={16} /></button>
-            <button className="button" disabled={p.importing} onClick={p.loadShowcase}>
-              {p.importing ? "正在导入…" : "导入内置演示记录"}
+            <button className="button primary" disabled={p.importing} onClick={p.loadShowcase}>
+              {p.importing ? "正在准备演示…" : "一键观看拦截演示"}<Icon name="arrow" size={16} />
             </button>
+            <button className="button" onClick={p.drill}>自己去演练试试</button>
           </div>
         </section>
         <section className="card recent">

@@ -74,6 +74,8 @@ AGENTS = {
 
 
 def python_for_hooks() -> str:
+    if getattr(sys, "frozen", False):
+        return sys.executable
     return os.environ.get("SGDEMO_PYTHON") or sys.executable
 
 
@@ -96,12 +98,18 @@ def install(
     return path, bool(configure(agent, path, block))
 
 
-def uninstall(agent: str, *, path: Path | None = None) -> tuple[Path, int]:
+def _legacy_frozen_hook(url: str) -> tuple[str, str] | None:
+    if getattr(sys, "frozen", False):
+        return python_for_hooks(), url
+    return None
+
+
+def uninstall(agent: str, *, path: Path | None = None, url: str = DEFAULT_URL) -> tuple[Path, int]:
     path = path or config_path(agent)
-    return path, configure(agent, path, None)
+    return path, configure(agent, path, None, legacy_hook=_legacy_frozen_hook(url))
 
 
-def status(agent: str) -> dict[str, Any]:
+def status(agent: str, *, url: str = DEFAULT_URL) -> dict[str, Any]:
     spec = AGENTS[agent]
     path = config_path(agent)
     cli = next((exe for name in spec.cli if (exe := shutil.which(name))), None)
@@ -117,12 +125,20 @@ def status(agent: str) -> dict[str, Any]:
     installed = bool(cli or desktop)
     error = ""
     try:
-        hooks = inspect_config(agent, path)
+        hooks = inspect_config(agent, path, legacy_hook=_legacy_frozen_hook(url))
     except (OSError, RuntimeError) as exc:
-        hooks = {"hooks_installed": False, "hooks_enabled": False, "protected": False, "hook_count": 0}
+        hooks = {
+            "hooks_installed": False,
+            "hooks_enabled": False,
+            "protected": False,
+            "hook_count": 0,
+            "hook_executable_missing": False,
+        }
         error = str(exc)
     if error:
         state = "配置无法读取，请检查文件后重试"
+    elif hooks["hook_executable_missing"]:
+        state = "钩子的保护服务可执行文件已丢失，请重新开启防护"
     elif hooks["protected"]:
         state = "已开启防护"
     elif hooks["hooks_installed"]:
@@ -154,8 +170,8 @@ def status(agent: str) -> dict[str, Any]:
     }
 
 
-def detect() -> dict[str, dict[str, Any]]:
-    return {agent: status(agent) for agent in AGENTS}
+def detect(*, url: str = DEFAULT_URL) -> dict[str, dict[str, Any]]:
+    return {agent: status(agent, url=url) for agent in AGENTS}
 
 
 # Compatibility with existing CLI integrations.

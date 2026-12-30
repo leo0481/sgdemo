@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 import json
 import os
-import shlex
 import subprocess
 import sys
 import tempfile
@@ -19,6 +18,7 @@ from urllib.request import Request
 from urllib.response import addinfourl
 
 from sgdemo import agents as A
+from sgdemo.config_manager import hook_argv
 from sgdemo.hook import EXIT_BLOCK, EXIT_OK
 from sgdemo.hook import main as hook_main
 from sgdemo.protection import set_mode
@@ -92,8 +92,9 @@ class BridgeTest(unittest.TestCase):
             [sys.executable, "-m", "sgdemo.hook", "--url", self.url, *extra],
             input=payload,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             cwd=Path(__file__).resolve().parents[1],
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
         )
         return p.returncode, p.stdout, p.stderr
 
@@ -287,9 +288,9 @@ class ZcodeConfigTest(unittest.TestCase):
 class CodebuddyConfigTest(unittest.TestCase):
     def test_block_shape_and_shell_quoting(self) -> None:
         b = A.codebuddy_hooks_block("http://127.0.0.1:8790", "/opt/py bin/python3")
-        cmd = b["PreToolUse"][0]["hooks"][0]["command"]
+        entry = b["PreToolUse"][0]["hooks"][0]
         self.assertEqual(
-            shlex.split(cmd),
+            hook_argv("codebuddy", entry),
             [
                 "/opt/py bin/python3",
                 "-P",

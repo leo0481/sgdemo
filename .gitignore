@@ -20,6 +20,7 @@ ui/dist/
 # tauri
 src-tauri/target/
 src-tauri/gen/
+/src-tauri/binaries/
 
 # build / scratch
 *.egg-info/
